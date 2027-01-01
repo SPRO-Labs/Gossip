@@ -30,7 +30,14 @@ parser.add_argument(
     action="store_true",
     help="count PostgreSQL identity lookups during fanout in the disposable database",
 )
+parser.add_argument(
+    "--filtered",
+    action="store_true",
+    help="alternate two equal capability groups during ephemeral fanout",
+)
 args = parser.parse_args()
+if args.filtered and args.clients not in (10, 100):
+    parser.error("--filtered requires 10 or 100 clients")
 if args.extras and args.clients not in (10, 100):
     parser.error("--extras requires 10 or 100 clients")
 if not 5 <= args.samples <= 1000:
@@ -153,10 +160,14 @@ class Bench(Service):
         if args.clients == 1000:
             asyncio.run(self.idle())
             return
+        groups = ("audit", "read")
+        if args.filtered:
+            self.sql(f"UPDATE agents SET capabilities=ARRAY['audit','read'] WHERE project='{P}'")
         with ExitStack() as stack:
             clients = []
             for i in range(args.clients):
                 ws = stack.enter_context(self.stream(f"a{i}"))
+                filters = {"kind": "bench", "capability": groups[i % 2]} if args.filtered else {}
                 ws.send(
                     json.dumps(
                         {
@@ -164,6 +175,7 @@ class Bench(Service):
                             "project": P,
                             "channels": ["project"],
                             "cursor": 0,
+                            **filters,
                         }
                     )
                 )
@@ -178,24 +190,37 @@ class Bench(Service):
             start = now()
             for i in range(args.samples):
                 t = now()
-                self.api(
-                    "/v1/events", dict(event, durable=False), f"a{i % args.clients}"
-                )
-                for ws in clients:
-                    assert json.loads(ws.recv(timeout=8))["event"]["body"] == body
+                msg = dict(event, durable=False)
+                readers = clients
+                if args.filtered:
+                    msg["capability"] = groups[i % 2]
+                    msg["body"] = {"v": f"{i:04d}" + body["v"][4:]}
+                    readers = clients[i % 2 :: 2]
+                self.api("/v1/events", msg, f"a{i % args.clients}")
+                for ws in readers:
+                    received = json.loads(ws.recv(timeout=8))["event"]
+                    assert received["body"] == msg["body"]
+                    assert received.get("capability") == msg.get("capability")
                 times.append((now() - t) * 1000)
                 time.sleep(max(0, (i + 1) / (18 * args.clients) - (now() - start)))
-            stats("ephemeral_to_last_reader", times, now() - start, **self.usage())
+            label = "filtered_to_last_reader" if args.filtered else "ephemeral_to_last_reader"
+            stats(label, times, now() - start, **self.usage())
 
             if args.profile:
                 counts = self.sql("""SELECT coalesce(sum(calls),0),coalesce(sum(total_exec_time),0)
-                    FROM pg_stat_statements WHERE query LIKE 'SELECT project,agent,channels,token_hash FROM agents%'""")
+                    FROM pg_stat_statements WHERE query LIKE 'SELECT project,agent,channels,token_hash%FROM agents%'""")
                 calls, ms = counts.split("|")
                 report(
                     test="identity_profile",
                     calls=int(calls),
                     db_exec_ms=round(float(ms), 3),
                 )
+
+            if args.filtered:
+                # Each final marker must be next, with no extra frames queued.
+                for ws in clients:
+                    ws.send(json.dumps({"type": "heartbeat"}))
+                    assert json.loads(ws.recv(timeout=8))["type"] == "pong"
 
         # At most 16 concurrent publishers. Pace within the actual write quota.
         def post(i):

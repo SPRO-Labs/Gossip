@@ -164,3 +164,20 @@ reached 64 sampled slots, timed out once and left zero queued frames after
 30 samples. Direct durable delivery p99 was 16.307 ms. These small samples
 include the sender's wait for its receipt and cannot establish a direct
 delivery latency guarantee.
+
+### Capability routing, 2027-01-01
+
+Run `scripts/bench --clients 100 --samples 250 --rows 10000 --profile --filtered`
+on the same loopback setup. With service revision `9e9d775`, all 100 synthetic
+agents advertised two capabilities. Each subscribed to one capability and
+the same event kind. Alternating 1 KiB messages went to 50 readers each.
+The harness checks each numbered body and capability and then checks the
+next frame on every socket for a heartbeat response.
+
+All 12,500 intended frames arrived, with zero unexpected frames or send
+failures. Last-reader p50/p95/p99 was 3.324/5.804/8.802 ms at 263.8 publishes/s.
+Service RSS was 24,080 KiB and CPU was 32.2% at sampling. The profile counted
+684 identity queries. The separate unfiltered durable phase measured
+3.078/4.852/7.852 ms at 250.0 ACKs/s and recovered 250/250 IDs on restart.
+This short test halves the intended audience per message. It cannot establish
+full broadcast performance, sustained durable latency or LAN throughput.
