@@ -200,3 +200,47 @@ phase measured 5.517 ms ACK p99 at 249.6 ACKs/s and recovered 250/250 IDs
 after a forced restart. The same commands on the preceding revision
 `c51c77b` gave 26.766 ms filtered p99 and 26.091 ms durable p99. The
 variation between short runs prevents a causal speedup claim.
+
+### Memory ranking, 2027-01-01
+
+Build release binaries for baseline `6b7cf69` and candidate `8a01add` on
+the loopback setup above. Keep the baseline separately and run
+`python3 tests/retrieval.py --baseline /path/to/old/gossipd --check` from
+the candidate checkout. Omit --baseline for the single-build CI check.
+
+The fixture contains 10,000 unrelated notes and two matches for each of
+12 queries. Four favor terms in order, four favor a newer observation
+inserted before an older one and four control for proximity. The test
+clones the baseline database, migrates the copy and alternates which
+build receives each HTTP query first. One warm-up round precedes ten
+timed rounds per build. RSS is the maximum of 11 process samples.
+
+Each pair improved first-place hits from 4/12 to 12/12 and mean reciprocal
+rank from 0.6667 to 1.0000. The labels encode specific preferences. This
+test covers lexical retrieval only. The integration suite separately tests
+hybrid ranking, model changes, attribution and fallback with a local stub.
+
+| Pair | Build | p50 / p95 / p99 ms, 120 queries | RSS KiB |
+| --- | --- | --- | ---: |
+| 1 | Baseline | 4.681 / 15.075 / 25.030 | 9,616 |
+| 1 | Candidate | 4.807 / 19.735 / 95.070 | 10,016 |
+| 2 | Baseline | 2.869 / 5.326 / 8.082 | 10,576 |
+| 2 | Candidate | 2.944 / 6.008 / 17.396 | 10,464 |
+| 3 | Baseline | 4.257 / 23.936 / 32.520 | 10,528 |
+| 3 | Candidate | 4.230 / 22.860 / 35.115 | 10,480 |
+
+Separate `scripts/bench --clients 10 --samples 120 --rows 100000` runs
+use 100 single-term queries per build with 100 matches each. All 400
+succeeded. Rows follow execution order.
+
+| Build | p50 / p95 / p99 ms | RSS KiB | CPU % | Database bytes |
+| --- | --- | ---: | ---: | ---: |
+| Baseline | 7.434 / 18.101 / 23.462 | 9,856 | 3.3 | 55,072,435 |
+| Candidate | 5.082 / 25.028 / 50.904 | 9,696 | 2.5 | 55,072,435 |
+| Candidate | 4.740 / 6.767 / 9.662 | 9,728 | 10.3 | 55,072,435 |
+| Baseline | 6.947 / 12.262 / 22.083 | 9,824 | 4.8 | 55,064,243 |
+
+Both candidate 100k runs met the 50 ms p95 target. Median paired latency
+changed by at most 0.126 ms and sampled RSS rose by at most 400 KiB.
+Paired p99 was higher in all three runs, particularly in the first pair.
+These short shared-host measurements cannot rule out a tail regression.
