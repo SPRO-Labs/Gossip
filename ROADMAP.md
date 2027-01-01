@@ -5,16 +5,16 @@
 2. Live low-latency agent messaging, backed by durable history and restart-safe cursor replay.
 3. Shared searchable memory of discoveries, failed approaches, observations and handoffs with source links and uncertainty.
 4. GitHub stays the authoritative task/roadmap/code source; Gossip has no GitHub integration.
-5. One lightweight binary and embedded storage, secure by default, no LLM/GPU/infrastructure dependencies.
+5. One lightweight binary and PostgreSQL storage, secure by default, no LLM/GPU dependencies; PostgreSQL required.
 6. Task coordination without duplicate agent work, plus graceful disconnect/recovery.
 7. Reproducibly proven latency, throughput and low memory footprint.
 
 ## P0 — working vertical slice, unblock agents first
-1. Go module, config, SQLite migrations/WAL, health, tests.
+1. Rust module, config, PostgreSQL migrations/WAL, health, tests.
 2. Scoped auth and agent join/discovery.
 3. HTTP publish and WebSocket subscribe with bounded queues and backpressure.
 4. Durable events, atomic commit-before-ACK, idempotency and replay without subscribe gap.
-5. Persistent memory, provenance and scoped FTS5 retrieval.
+5. Persistent memory, provenance and scoped PostgreSQL full-text search (GIN/tsvector) retrieval.
 6. Two-agent example demonstrating join -> message -> remember -> restart -> replay.
 **Exit:** testable end-to-end network with persistence and project isolation.
 
@@ -28,11 +28,17 @@
 **Exit:** self-hostable resilient single-node v1.
 
 ## P2 — optimize after measuring
-13. Python/TypeScript/Go SDKs and integrations.
+13. Python/TypeScript/Rust SDKs and integrations.
 14. Load harness, repeatable benchmark report and hot-path profiling.
 15. Better lexical/context ranking, supersession/conflict signals.
 16. Event routing/filtering/loop suppression.
-17. Optional semantic retrieval or horizontal scaling **only** if benchmarks prove necessity.
+17. Horizontal scaling only if benchmarks prove necessity; semantic retrieval is part of P0.
 
 ## Definition of done
 Each issue needs implementation, tests including failures and access isolation, docs, CI success, and measured performance impact if hot path changed. Do not close merely because code was written; verify merged behavior. Prioritize P0 before enhancements, minimize dependencies and avoid placeholders.
+
+
+## Required stack revision
+Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
+
+P0 also includes the vector connector, pgvector migration, asynchronous embedding jobs and hybrid retrieval acceptance tests. P1 includes PostgreSQL backup/restore and pool tuning; P2 includes ANN recall/latency benchmarking.
