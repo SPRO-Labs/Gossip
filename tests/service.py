@@ -91,6 +91,49 @@ class Service(unittest.TestCase):
                        additional_headers={"Authorization":"Bearer "+self.tokens[who]} if who else {},
                        proxy=None, close_timeout=1)
 
+    def test_append(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Only this synthetic project writes during the test. Fail the
+        # transaction after the append statement has returned its result.
+        project = "synthetic/other"
+        path = "/v1/events"
+        event = dict(project=project, channel="project", kind="note", body={"v": 1})
+        self.sql("""
+            CREATE FUNCTION fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic deferred failure'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON events
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (NEW.idem='deferred') EXECUTE FUNCTION fail_commit();
+            CREATE TRIGGER reject_regression AFTER UPDATE OF head ON projects
+            FOR EACH ROW WHEN (NEW.head <= OLD.head) EXECUTE FUNCTION fail_commit();
+        """)
+        self.addCleanup(self.sql, """
+            DROP TRIGGER reject_commit ON events;
+            DROP TRIGGER reject_regression ON projects;
+            DROP FUNCTION fail_commit();
+        """)
+
+        def head():
+            return int(self.sql(f"SELECT head FROM projects WHERE project='{project}'"))
+
+        def send(key):
+            return self.api(path, dict(event, idempotency_key=key), "carl")["seq"]
+
+        with ThreadPoolExecutor(8) as pool:
+            same = list(pool.map(send, ["same"] * 8))
+            self.assertEqual(len(set(same)), 1)
+            seqs = list(pool.map(send, [f"distinct-{i}" for i in range(16)]))
+        self.assertEqual(len(set(seqs)), 16)
+        self.assertGreater(min(seqs), same[0])
+        self.assertEqual(head(), max(seqs))
+        self.assertEqual(send("same"), same[0])
+        self.api(path, dict(event, idempotency_key="same", body={}), "carl", 409)
+        self.api(path, dict(event, idempotency_key="deferred"), "carl", 503)
+        self.assertEqual(head(), max(seqs))
+        rows = self.api(path + "?project=" + project, who="carl")
+        self.assertEqual([r["seq"] for r in rows], [same[0]] + sorted(seqs))
+
     def test_events(self):
         from concurrent.futures import ThreadPoolExecutor
         from websockets.exceptions import InvalidStatus

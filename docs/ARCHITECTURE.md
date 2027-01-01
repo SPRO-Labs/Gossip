@@ -32,6 +32,21 @@ Indexes on scoped event sequence, idempotency and memory fields.
 ## Correctness first
 Durable event: validate -> commit -> ACK -> fanout; clients reconnect with persisted cursor, replay at least once and deduplicate by event ID. Close slow clients rather than silently drop events. Bounded queues, bounded message size, bounded worker count. Serialize ordered project fanout after concurrent writes. Ephemeral events need no disk writes and carry no delivery guarantee. Prevent replay-to-live handoff gaps. Memory is not authoritative; mark unverified by default, include source URLs, allow expiry/supersession and surface contradictions.
 
+### Durable event ordering
+
+For a new original publish, one PostgreSQL command locks the project's row,
+inserts from that locked row and advances the project head from the inserted
+sequence. The insert depends on the lock result so another writer cannot
+allocate a sequence for this project while its predecessor is still committing.
+Sequence gaps after retries or rollback are valid. Forwarding takes the same
+lock before rereading the source, grants and deadline.
+
+On a uniqueness conflict the insert returns no row and the head stays put.
+A separate lookup under READ COMMITTED can see a competing transaction that
+finished during the lock wait. Only a matching sender, project, channel, key
+and payload can recover the receipt. Both paths require an explicit successful
+commit before returning a receipt. Only a new committed row wakes subscribers.
+
 ### Ephemeral delivery authorization
 
 Only subscribed sockets consume the project's 64-slot broadcast ring. After

@@ -362,21 +362,32 @@ async fn store(
 ) -> Result<Value> {
     check((1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))?;
     let mut tx = app.db.begin().await?;
-    // Sequence allocation alone doesn't imply commit order. Lock before allocating.
-    sqlx::query("SELECT FROM projects WHERE project=$1 FOR UPDATE")
-        .bind(&a.project)
-        .fetch_one(&mut *tx)
-        .await?;
     let (payload, may_insert) = match content {
         Content::Original(payload) => (payload, true),
-        Content::Forward(from) => forwarded(&mut tx, a, channel, from).await?,
+        Content::Forward(from) => {
+            // Check routing, revocation and TTL only after earlier writers finish.
+            sqlx::query("SELECT FROM projects WHERE project=$1 FOR UPDATE")
+                .bind(&a.project)
+                .fetch_one(&mut *tx)
+                .await?;
+            forwarded(&mut tx, a, channel, from).await?
+        }
     };
     // An expired retry can still recover its committed receipt. It cannot
     // create another copy or extend the root's deadline.
     let seq = if may_insert {
         sqlx::query_scalar::<_, i64>(
-            "INSERT INTO events(project,sender,channel,idem,payload) VALUES($1,$2,$3,$4,$5)
-             ON CONFLICT DO NOTHING RETURNING seq",
+            // INSERT consumes the locked row before allocating its identity.
+            // Only a new event supplies a sequence to advance the project head.
+            "WITH locked_project AS MATERIALIZED (
+                SELECT project FROM projects WHERE project=$1 FOR UPDATE
+             ), appended AS (
+                INSERT INTO events(project,sender,channel,idem,payload)
+                SELECT project,$2,$3,$4,$5 FROM locked_project
+                ON CONFLICT DO NOTHING RETURNING seq
+             )
+             UPDATE projects SET head=appended.seq FROM appended
+             WHERE project=$1 RETURNING head",
         )
         .bind(&a.project)
         .bind(&a.agent)
@@ -389,13 +400,10 @@ async fn store(
         None
     };
     let id = if let Some(seq) = seq {
-        sqlx::query("UPDATE projects SET head=$2 WHERE project=$1")
-            .bind(&a.project)
-            .bind(seq)
-            .execute(&mut *tx)
-            .await?;
         seq
     } else {
+        // A competing insert may have committed while we waited for the
+        // project lock. Read its receipt with a fresh READ COMMITTED snapshot.
         sqlx::query_scalar("SELECT seq FROM events WHERE project=$1 AND sender=$2 AND channel=$3 AND idem=$4 AND payload=$5")
             .bind(&a.project).bind(&a.agent).bind(channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
     };
