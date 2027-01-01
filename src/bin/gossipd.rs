@@ -1,6 +1,7 @@
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use gossip::App;
-use sqlx::postgres::PgPoolOptions;
+use sqlx_core::migrate::{Migration, MigrationType, Migrator};
+use sqlx_postgres::PgPoolOptions;
 use std::{env, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, signal};
 
@@ -43,7 +44,13 @@ async fn serve() -> Result<(), &'static str> {
             sqlx::query("SELECT set_config('statement_timeout','4s',false),set_config('idle_in_transaction_session_timeout','5s',false),set_config('synchronous_commit','on',false),set_config('timezone','UTC',false)").execute(conn).await?;
             Ok(())
         })).connect(&env::var("DATABASE_URL").map_err(|_|"DATABASE_URL")?).await.map_err(|_|"database connection")?;
-    sqlx::migrate!().run(&db).await.map_err(|_| "migration")?;
+    Migrator {
+        migrations: include!(concat!(env!("OUT_DIR"), "/embedded.rs")).into(),
+        ..Migrator::DEFAULT
+    }
+    .run(&db)
+    .await
+    .map_err(|_| "migration")?;
     let mut app = App::new(db.clone());
     app.vector = gossip::vector::Connector::config()?.map(std::sync::Arc::new);
     let worker = app.vector.clone().map(|worker| {
