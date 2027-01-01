@@ -384,3 +384,46 @@ The service recorded 100 lagged readers. There were 141 incomplete attempts,
 843 unsent broadcasts and 13,804 unobserved frames after attempts. The
 16 completions are a biased subset. CPU sampled after timeout does not
 describe peak load. The 10 ms target remains unmet.
+
+### Bounded ephemeral groups, 2027-01-01
+
+The release setup above compared main `8f10010` with `bde4328` using the
+latter's driver for both. To repeat, save the baseline release binary before
+switching to the candidate. Set BASELINE to its absolute path. Run separately
+on loopback with 1 KiB bodies.
+
+```sh
+GOSSIP_BIN="$BASELINE" uv run --isolated --with websockets==17.4 python tests/bench.py --clients 100 --samples 250 --paced-rate 250 --profile
+scripts/bench --clients 100 --samples 250 --paced-rate 250 --profile
+```
+
+The 250/s pair ran baseline first. For the 1,000/s pair set both samples
+and paced rate to 1000 and run the candidate first. For the smaller check
+set all three numbers to 10, candidate first with both commands under nice -n 12.
+The delivery profile counts only batched identity lookups in the disposable
+database. SQL ms sums execution time across calls and excludes pool wait
+and network time. Scheduled percentiles in ms exclude incomplete broadcasts.
+
+| Build | Readers | Target/s | Receipts | Frames | Complete | Late or incomplete | Calls | SQL ms | Scheduled p50 / p95 / p99 | RSS KiB | CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| Main | 100 | 250 | 116 | 2,217 | 18 | 250 | 397 | 65.750 | 165.636 / 465.838 / 465.838 | 8,096 | 0.0 |
+| Candidate | 100 | 250 | 250 | 25,000 | 250 | 144 | 411 | 51.214 | 11.283 / 64.835 / 85.268 | 24,336 | 35.9 |
+| Main | 100 | 1,000 | 99 | 2,290 | 17 | 999 | 397 | 15.665 | 48.541 / 90.417 / 90.417 | 10,096 | 0.0 |
+| Candidate | 100 | 1,000 | 303 | 20,047 | 144 | 1,000 | 223 | 22.789 | 57.629 / 131.278 / 155.136 | 13,232 | 0.0 |
+| Main | 10 | 10 | 10 | 100 | 10 | 7 | 28 | 0.783 | 11.384 / 115.810 / 115.810 | 11,520 | 2.1 |
+| Candidate | 10 | 10 | 10 | 100 | 10 | 5 | 20 | 0.605 | 9.893 / 32.314 / 32.314 | 11,456 | 1.4 |
+
+The 250/s baseline failed after 228 attempts with 22 unsent and 100
+lagged readers. Its resource snapshot came after timeout. The candidate
+completed 237.6 broadcasts/s with zero lagged readers. Its dispatch p99
+alone reached 18.427 ms. Load on the shared host varied substantially.
+Neither the failed baseline nor ten successful small broadcasts establish
+a repeatable latency improvement.
+
+Both 1,000/s trials failed with lag and timeouts. Main attempted 142 sends
+and left 858 unsent. The candidate attempted 344 and left 656 unsent.
+The service reported 100 and 77 lagged readers respectively. Dispatch p99
+rose from 0.893 to 127.059 ms as the shared Python client processed more
+frames. The driver observed 20,047 of 20,117 candidate socket writes.
+Neither completion subset gives a valid full-run p99. The 1,000/s LAN
+target remains open.
