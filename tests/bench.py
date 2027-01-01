@@ -42,7 +42,7 @@ parser.add_argument(
 )
 args = parser.parse_args()
 if args.paced_rate is not None:
-    if args.filtered or args.profile or args.extras or args.clients == 1000:
+    if args.filtered or args.extras or args.clients == 1000:
         parser.error("paced fanout runs separately with 1, 10 or 100 agents")
     if args.bytes != 1024 or not 1 <= args.paced_rate <= min(1000, 18 * args.clients):
         parser.error("use 1 KiB and a positive rate up to min(1000, 18 per agent)")
@@ -175,9 +175,18 @@ class Bench(Service):
         if args.paced_rate is not None:
             from paced import Fanout
 
+            if args.profile:
+                self.sql("CREATE EXTENSION pg_stat_statements; SELECT pg_stat_statements_reset()")
             trial = Fanout(event, args.clients, args.samples, args.paced_rate)
             result = asyncio.run(trial.run(self))
             usage = self.usage()
+            if args.profile:
+                counts = self.sql("""SELECT coalesce(sum(calls),0),coalesce(sum(total_exec_time),0)
+                    FROM pg_stat_statements WHERE query LIKE
+                    'SELECT project,agent,channels,token_hash%FROM agents%token_hash=ANY%'""")
+                calls, ms = counts.split("|")
+                report(test="delivery_profile", calls=int(calls), db_exec_ms=round(float(ms), 3))
+                assert int(calls) > 0 or not result["frames"]
             report(**result, **usage)
             assert not result["failures"] and result["complete"] == args.samples
             assert result["receipts"] == args.samples

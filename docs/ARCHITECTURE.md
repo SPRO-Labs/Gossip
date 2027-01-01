@@ -49,17 +49,26 @@ commit before returning a receipt. Only a new committed row wakes subscribers.
 
 ### Ephemeral delivery authorization
 
-Only subscribed sockets consume the project's 64-slot broadcast ring. After
-matching the channel, readers waiting for delivery in the same project can
-share a PostgreSQL query. The first reader yields once to collect peers.
-The batch closes before the query starts and accepts at most 1,024 entries,
-the process socket limit. Later deliveries require a new query.
+Only subscribed sockets consume the project's 64-slot broadcast ring.
+The publisher encodes one immutable WebSocket frame per ephemeral event.
+Each reader takes up to eight already available events without waiting for
+more. It applies channel, kind and capability filters to each event and
+retains references only to matching frames. An overrun during collection
+still signals lag and ends the subscription.
+
+The reader closes this group before requesting authorization. Readers in
+the same project can share one PostgreSQL query. The first reader yields
+once and collects peers while acquiring a pool connection. The batch closes
+before SQL starts, even if acquisition fails. It accepts at most 1,024
+readers, the process socket limit. An event arriving
+after collection always requires a new check. If a send returns pending,
+the socket must reauthorize before sending any remaining frames.
 
 Each reader must find its own non-revoked token hash in the result and match
 the original project, agent and channel grants. Missing rows, changed grants
 and lookup failures stop delivery. A revocation committed before the query
-takes its snapshot blocks that delivery. An already authorized frame may
-still be in flight. No authorization results are cached across batches.
+takes its snapshot blocks that delivery. An already authorized group may
+still be in flight. No authorization results are cached across groups.
 
 ## Memory
 Project-scoped PostgreSQL full-text search (GIN/tsvector) + recency + exact ref filtering; asynchronous embeddings via the vector connector. Capture discoveries, failed attempts, handoffs and recent relevant communications, with provenance and TTL. Semantic retrieval is included via pgvector and an asynchronous embedding connector.

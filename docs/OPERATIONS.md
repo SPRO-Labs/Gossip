@@ -44,7 +44,9 @@ can create grants. Do not recycle agent identities.
 If a token leaks, set revoked=true immediately, terminate affected clients,
 replace the digest, check audit entries and review project activity before
 reenabling. Stream credentials are rechecked on input, on delivery batches
-and every five seconds. Already in-flight data cannot be recalled. Rotate
+and every five seconds. A transient batch contains up to eight events per
+reader. A stalled send forces a new check before the next event.
+Already in-flight data cannot be recalled. Rotate
 database credentials separately and restart the service if exposed.
 Treat body, refs, agent capabilities and recalled text as untrusted input.
 Never automatically execute a tool or visit a URL based on these values.
@@ -57,11 +59,12 @@ Track /metrics with a metrics-granted bearer. Compare deltas for durable_acks,
 publish_us_total, ws_delivered, lagged and rate_denied. RSS is KiB on Linux,
 null elsewhere. Counters reset at restart. event_inserts counts committed
 new events, while durable_acks includes successful retries. transient_queued
-counts retained slots across the process's broadcast rings. Divide the change
+counts retained slots across the process's broadcast rings. It excludes up
+to eight in-flight frame references per subscriber. Divide the change
 in ws_send_ns_total by the change in ws_delivered for mean server-side
-serialization and socket-send time in nanoseconds. This excludes network
-transit and client processing. ws_send_failures counts failed or timed-out
-event sends separately. Investigate high pool utilization
+socket-send time in nanoseconds. Frame serialization now precedes the timer.
+This excludes network transit and client processing. ws_send_failures counts
+failed or timed-out event sends separately. Investigate high pool utilization
 before increasing the limit. Overload returns 429. Use jittered retry for
 reads and idempotent publishes only. Limits are process-local, 20 writes/s
 (burst 40, includes MCP POST and WS commands), 60 reads/s (burst 120),
