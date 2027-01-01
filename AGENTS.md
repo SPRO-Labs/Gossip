@@ -14,10 +14,14 @@ Before merging: cargo test --workspace, concurrency/integration tests, authZ neg
 ## Required stack revision
 Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
 
-
 ## Autonomous integration
-Review and test each small PR in dependency order. Merge through GitHub when
-checks and branch rules permit. Verify the remote main SHA and rerun acceptance
-there before closing linked issues. Close a milestone only after its entire exit
-gate passes. Resolve blockers before opening more dependent PRs. Never bypass
-protections, fabricate approvals, rewrite history or overwrite collaborators.
+Review and test one small, dependency-ready PR at a time. Merge through normal GitHub
+checks into main, verify remote main and rerun acceptance there. Close only
+accepted issues and milestones whose entire exit gate passes.
+
+Then inventory local and remote branches. Delete only obsolete feature refs
+whose exact PR head and merge commit are in main (or verified equivalent
+squash/rebase). Check for later commits, worktrees, pending changes, open or
+dependent PRs and collaborator use. Keep active, protected, default, release,
+unmerged or uncertain refs. Report refusals. Never force, rewrite history,
+bypass checks, fabricate approvals or overwrite collaborators' changes.
