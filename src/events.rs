@@ -4,10 +4,11 @@ use axum::extract::{
     ws::{Message, WebSocket},
 };
 use serde::Serialize;
+use sqlx::Connection;
 use std::{
     collections::HashMap,
     sync::{Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{OnceCell, Semaphore, broadcast},
@@ -378,7 +379,11 @@ async fn store(
     start: std::time::Instant,
 ) -> Result<Value> {
     check((1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))?;
-    let mut tx = app.db.begin().await?;
+    let acquire = Instant::now();
+    let mut connection = app.db.acquire().await?;
+    let begin = Instant::now();
+    let mut tx = connection.begin().await?;
+    let write = Instant::now();
     let (payload, may_insert) = match content {
         Content::Original(payload) => (payload, true),
         Content::Forward(from) => {
@@ -424,8 +429,10 @@ async fn store(
         sqlx::query_scalar("SELECT seq FROM events WHERE project=$1 AND sender=$2 AND channel=$3 AND idem=$4 AND payload=$5")
             .bind(&a.project).bind(&a.agent).bind(channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
     };
+    let commit = Instant::now();
     tx.commit().await?;
-    app.limits.commit(start, seq.is_some());
+    app.limits
+        .commit(start, seq.is_some(), [acquire, begin, write, commit]);
     if seq.is_some() {
         app.hub.feed(&a.project).changes.send_replace(());
     }
