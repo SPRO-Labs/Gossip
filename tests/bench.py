@@ -330,7 +330,8 @@ class Bench(Service):
         if "durable_phases" in metrics:
             phases = metrics["durable_phases"]
             assert metrics["durable_acks"] == metrics["event_inserts"] == args.samples
-            assert set(phases) == {"acquire", "begin", "write", "commit"}
+            expected = {"acquire", "begin", "write", "commit"}
+            assert set(phases) in (expected, expected | {"admission"})
             assert sum(p["total_us"] for p in phases.values()) <= metrics["publish_us_total"]
             assert all(0 <= p["over_25ms"] <= args.samples for p in phases.values())
             report(test="durable_service", n=args.samples, phases=phases,

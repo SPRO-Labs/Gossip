@@ -702,7 +702,7 @@ class Service(unittest.TestCase):
             event=dict(project=P,channel="project",kind="message",body={},idempotency_key="stats")
             receipt=self.api("/v1/events",event)
             committed = metrics()["durable_phases"]
-            self.assertEqual(set(committed), {"acquire", "begin", "write", "commit"})
+            self.assertEqual(set(committed), {"admission", "acquire", "begin", "write", "commit"})
             self.assertEqual(committed["commit"]["over_25ms"],
                              before["durable_phases"]["commit"]["over_25ms"] + 1)
             self.api("/v1/events", dict(event, body={"changed": True}), status=409)
@@ -710,7 +710,7 @@ class Service(unittest.TestCase):
             self.assertEqual(metrics()["durable_phases"], committed)
             self.assertEqual(self.api("/v1/events",event),receipt)
             retried = metrics()["durable_phases"]
-            for name in committed:
+            for name in ("acquire", "begin", "write", "commit"):
                 self.assertGreater(retried[name]["total_us"], committed[name]["total_us"])
             with self.stream("bob") as ws:
                 ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"],cursor=receipt["seq"])))
@@ -806,6 +806,59 @@ class Service(unittest.TestCase):
         self.stop()
         self.start()
         self.assertEqual(len(self.api(path)),2)
+
+
+    def test_write_contention(self):
+        import select
+        from concurrent.futures import ThreadPoolExecutor
+
+        def publish(i, who="alice", project=P, status=200, channel="project"):
+            event = dict(project=project, channel=channel, kind="work", body={},
+                         idempotency_key=f"pressure-{i}")
+            return self.api("/v1/events", event, who, status)
+
+        def blocked():
+            return int(self.sql("""SELECT count(*) FROM pg_stat_activity
+                WHERE wait_event_type='Lock' AND query LIKE 'WITH locked_project AS%'"""))
+
+        self.sql("UPDATE agents SET channels=ARRAY['metrics'] WHERE agent='carl'")
+        self.addCleanup(self.sql, "UPDATE agents SET channels=ARRAY['project'] WHERE agent='carl'")
+        self.addCleanup(self.sql, "UPDATE agents SET revoked=false WHERE agent='bob'")
+        command = ["docker", "exec", "-i", self.container, "psql", "-XqAt", "-U", "postgres",
+                   "-v", "ON_ERROR_STOP=1"]
+        with ThreadPoolExecutor(8) as workers, sp.Popen(
+            command, stdin=sp.PIPE, stdout=sp.PIPE, text=True
+        ) as db:
+            db.stdin.write("BEGIN; SET LOCAL idle_in_transaction_session_timeout='10s'; "
+                           f"SELECT project FROM projects WHERE project='{P}' FOR UPDATE;\n")
+            db.stdin.flush()
+            self.assertTrue(select.select([db.stdout], [], [], 5)[0])
+            self.assertEqual(db.stdout.readline().strip(), P)
+            try:
+                writes = [workers.submit(publish, i) for i in range(2)]
+                deadline = time.monotonic() + 2
+                while blocked() != 2:
+                    self.assertLess(time.monotonic(), deadline)
+                writes.extend(workers.submit(publish, i) for i in range(2, 5))
+                revoked = [workers.submit(publish, i, "bob", P, 401) for i in range(5, 7)]
+                revoked.append(workers.submit(publish, 7, "alice", P, 403, "dm:bob"))
+                for _ in range(30):
+                    stats = self.api("/metrics", who="carl")["process"]
+                    if stats["requests_in_flight"] == 9:
+                        break
+                    time.sleep(.02)
+                self.assertEqual(stats["requests_in_flight"], 9)
+                self.assertEqual(blocked(), 2)
+                self.assertTrue(publish(8, "eve", "other/gossip")["durable"])
+                self.sql("UPDATE agents SET revoked=true WHERE agent='bob'")
+            finally:
+                db.communicate("ROLLBACK;\n", timeout=6)
+            self.assertEqual(len({job.result()["seq"] for job in writes}), 5)
+            for job in revoked:
+                job.result()
+        self.assertEqual(self.sql("SELECT count(*) FROM events WHERE idem LIKE 'pressure-%'"), "6")
+        phases = self.api("/metrics", who="carl")["process"]["durable_phases"]
+        self.assertGreater(phases["admission"]["total_us"], 0)
 
 
 if __name__ == "__main__":

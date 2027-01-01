@@ -75,7 +75,9 @@ for each phase of successfully committed transactions, including retries.
 Divide the change in total_us by the change in durable_acks to estimate the
 mean microseconds per ACK. Concurrent snapshots can straddle updates.
 
-- acquire includes waiting for a pool connection and checking it out.
+- admission covers the wait for a project writer permit.
+- acquire includes waiting for a pool connection, checking it out and
+  rechecking permissions for writers that queued behind other writers.
 - begin covers the BEGIN round trip.
 - write includes project lock contention, the ordered append, any forwarding
   checks inside the transaction and duplicate receipt lookup.
@@ -85,6 +87,11 @@ These are service elapsed times. They include scheduling and database transit.
 The counters exclude request authentication and response delivery. A phase
 over 25 ms already exceeds the entire ACK budget. Several shorter phases may
 also exceed it together. Never sum the counts to estimate late requests.
+
+A single project's durable writes may hold at most two connections per
+process, or one when GOSSIP_POOL is 2 or 3. Multiple busy projects, reads
+and other database work can still saturate the pool. Retry timed-out
+publishes with the original idempotency key and payload.
 
 Event retention is unlimited unless GOSSIP_RETENTION_DAYS is set (1–36500).
 Set it beyond the maximum offline/retry window. After pruning, idempotency
