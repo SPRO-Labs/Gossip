@@ -9,3 +9,7 @@ Rate limit messages/search/auth, bound JSON depth and size, subscriptions and co
 Use transactionally consistent backups and test restores; protect at-rest data with deployment encryption where necessary. Leases are not access grants. Security test: auth bypass, stolen token rotation, cursor forgery, SSRF via links, prompt injection, lease stealing, replay abuse, resource exhaustion and project cross-read.
 
 Release gate: passing negative isolation tests, clean dependency and secret scans, documented incident and restore procedures.
+
+
+## Required stack revision
+Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
