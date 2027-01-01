@@ -1,4 +1,6 @@
+mod coord;
 mod events;
+mod mcp;
 mod memory;
 pub mod vector;
 use axum::{
@@ -135,6 +137,7 @@ pub fn routes(app: &App) -> Router<App> {
         .route("/v1/agents",get(|State(s):State<App>,Extension(a):Extension<Agent>,Query(q):Query<Scope>| async move{roster(&s,&a,q).await.map(Json)}))
         .merge(events::routes())
         .merge(memory::routes())
+        .merge(coord::routes()).merge(mcp::routes())
         .layer(DefaultBodyLimit::max(80*1024))
         .layer(middleware::from_fn_with_state(app.clone(),auth))
 }
