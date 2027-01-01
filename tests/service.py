@@ -681,6 +681,19 @@ class Service(unittest.TestCase):
                 self.fail("expected rate limit")
 
     def test_metrics(self):
+        self.api("/metrics", who="bob", status=403)
+        self.sql("""
+            CREATE FUNCTION delay_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.idem='stats-fail' THEN RAISE EXCEPTION 'deferred failure'; END IF;
+                PERFORM pg_sleep(0.04);
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER delay_commit AFTER INSERT ON events
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (NEW.idem IN ('stats', 'stats-fail')) EXECUTE FUNCTION delay_receipt();
+        """)
+        self.addCleanup(self.sql, "DROP TRIGGER delay_commit ON events; DROP FUNCTION delay_receipt()")
         self.sql("UPDATE agents SET channels=ARRAY['project','metrics'] WHERE agent='alice'")
         def metrics():
             return self.api("/metrics")["process"]
@@ -688,7 +701,17 @@ class Service(unittest.TestCase):
             before=metrics()
             event=dict(project=P,channel="project",kind="message",body={},idempotency_key="stats")
             receipt=self.api("/v1/events",event)
+            committed = metrics()["durable_phases"]
+            self.assertEqual(set(committed), {"acquire", "begin", "write", "commit"})
+            self.assertEqual(committed["commit"]["over_25ms"],
+                             before["durable_phases"]["commit"]["over_25ms"] + 1)
+            self.api("/v1/events", dict(event, body={"changed": True}), status=409)
+            self.api("/v1/events", dict(event, idempotency_key="stats-fail"), status=503)
+            self.assertEqual(metrics()["durable_phases"], committed)
             self.assertEqual(self.api("/v1/events",event),receipt)
+            retried = metrics()["durable_phases"]
+            for name in committed:
+                self.assertGreater(retried[name]["total_us"], committed[name]["total_us"])
             with self.stream("bob") as ws:
                 ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"],cursor=receipt["seq"])))
                 self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"subscribed")

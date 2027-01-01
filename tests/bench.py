@@ -40,7 +40,13 @@ parser.add_argument(
     type=int,
     help="run only numbered WebSocket fanout at this many scheduled broadcasts/s",
 )
+parser.add_argument(
+    "--durable-only", action="store_true",
+    help="run only paced HTTP writes and forced restart replay",
+)
 args = parser.parse_args()
+if args.durable_only and (args.paced_rate is not None or args.filtered or args.extras or args.clients == 1000):
+    parser.error("durable-only runs separately with 1, 10 or 100 agents")
 if args.paced_rate is not None:
     if args.filtered or args.extras or args.clients == 1000:
         parser.error("paced fanout runs separately with 1, 10 or 100 agents")
@@ -193,6 +199,11 @@ class Bench(Service):
             assert usage["ws_delivered"] == args.samples * args.clients
             assert not usage["lagged"] and not usage["ws_send_failures"]
             return
+        if args.durable_only:
+            if args.profile:
+                self.sql("CREATE EXTENSION pg_stat_statements")
+            self.durable(event)
+            return
         groups = ("audit", "read")
         if args.filtered:
             self.sql(f"UPDATE agents SET capabilities=ARRAY['audit','read'] WHERE project='{P}'")
@@ -254,29 +265,7 @@ class Bench(Service):
                     ws.send(json.dumps({"type": "heartbeat"}))
                     assert json.loads(ws.recv(timeout=8))["type"] == "pong"
 
-        if args.profile:
-            self.sql("SELECT pg_stat_statements_reset()")
-        acks, elapsed, rate = publish(self.api, event, args.clients, args.samples)
-        stats("durable_dispatch", [(a.sent - a.due) * 1000 for a in acks])
-        stats(
-            "durable_http",
-            [(a.received - a.sent) * 1000 for a in acks],
-            elapsed,
-            **self.usage(),
-        )
-        stats(
-            "durable_scheduled_ack",
-            [(a.received - a.due) * 1000 for a in acks],
-            elapsed,
-            target_per_second=rate,
-        )
-        if args.profile:
-            self.write_profile()
-        self.stop(crash=True)
-        t = now()
-        self.start()
-        last = verify_replay(self.api, event, args.clients, acks)
-        report(test="restart_replay", rows=len(acks), ms=round(1000 * (now() - t), 3))
+        last = self.durable(event)
         for first in range(1, args.rows + 1, 10000):
             time.sleep(0.05)
             self.sql(f"""INSERT INTO memories(project,author,kind,content,refs)
@@ -308,7 +297,45 @@ class Bench(Service):
         if args.extras:
             self.outage()
 
+    def durable(self, event):
+        if args.profile:
+            self.sql("SELECT pg_stat_statements_reset()")
+        acks, elapsed, rate = publish(self.api, event, args.clients, args.samples)
+        stats("durable_dispatch", [(a.sent - a.due) * 1000 for a in acks])
+        stats(
+            "durable_http",
+            [(a.received - a.sent) * 1000 for a in acks],
+            elapsed,
+            **self.usage(),
+        )
+        stats(
+            "durable_scheduled_ack",
+            [(a.received - a.due) * 1000 for a in acks],
+            elapsed,
+            target_per_second=rate,
+        )
+        if args.profile:
+            self.write_profile()
+        self.stop(crash=True)
+        t = now()
+        self.start()
+        last = verify_replay(self.api, event, args.clients, acks)
+        report(test="restart_replay", rows=len(acks), ms=round(1000 * (now() - t), 3))
+        return last
+
     def write_profile(self):
+        # Fresh fixture, no durable writes before this trial. Preserve support
+        # for older baseline binaries without service phase counters.
+        metrics = self.api("/metrics", who="carl")["process"]
+        if "durable_phases" in metrics:
+            phases = metrics["durable_phases"]
+            assert metrics["durable_acks"] == metrics["event_inserts"] == args.samples
+            assert set(phases) == {"acquire", "begin", "write", "commit"}
+            assert sum(p["total_us"] for p in phases.values()) <= metrics["publish_us_total"]
+            assert all(0 <= p["over_25ms"] <= args.samples for p in phases.values())
+            report(test="durable_service", n=args.samples, phases=phases,
+                   publish_us_total=metrics["publish_us_total"])
+
         # Return only aggregate counters, never query text or parameters.
         rows = self.sql("""WITH measured AS (
             SELECT CASE

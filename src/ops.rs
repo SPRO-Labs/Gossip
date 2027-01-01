@@ -34,12 +34,36 @@ struct Client {
     read: Bucket,
     write: Bucket,
 }
+
+#[derive(Default)]
+struct Phase {
+    total_us: AtomicU64,
+    over_25ms: AtomicU64,
+}
+
+impl Phase {
+    fn observe(&self, elapsed: Duration) {
+        self.total_us.fetch_add(elapsed.as_micros() as u64, Relaxed);
+        if elapsed > Duration::from_millis(25) {
+            self.over_25ms.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({"total_us": self.total_us.load(Relaxed), "over_25ms": self.over_25ms.load(Relaxed)})
+    }
+}
+
 pub(super) struct Limits {
     auth: Mutex<Bucket>,
     clients: Mutex<HashMap<Vec<u8>, Client>>,
     requests: Semaphore,
     commits: AtomicU64,
     commit_us: AtomicU64,
+    acquire: Phase,
+    begin: Phase,
+    write: Phase,
+    commit: Phase,
     pub lag: AtomicU64,
     delivered: AtomicU64,
     send_ns: AtomicU64,
@@ -55,6 +79,10 @@ impl Default for Limits {
             requests: Semaphore::new(96),
             commits: AtomicU64::default(),
             commit_us: AtomicU64::default(),
+            acquire: Phase::default(),
+            begin: Phase::default(),
+            write: Phase::default(),
+            commit: Phase::default(),
             lag: AtomicU64::default(),
             delivered: AtomicU64::default(),
             send_ns: AtomicU64::default(),
@@ -96,13 +124,24 @@ impl Limits {
             self.send_failures.fetch_add(1, Relaxed);
         }
     }
-    pub fn commit(&self, start: Instant, inserted: bool) {
+    pub fn commit(
+        &self,
+        start: Instant,
+        inserted: bool,
+        [acquire, begin, write, commit]: [Instant; 4],
+    ) {
+        // Count only completed transactions, including idempotent retries.
+        let end = Instant::now();
+        self.acquire.observe(begin - acquire);
+        self.begin.observe(write - begin);
+        self.write.observe(commit - write);
+        self.commit.observe(end - commit);
         if inserted {
             self.event_inserts.fetch_add(1, Relaxed);
         }
         self.commits.fetch_add(1, Relaxed);
         self.commit_us
-            .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            .fetch_add((end - start).as_micros() as u64, Relaxed);
     }
 }
 pub(super) async fn guard(
@@ -147,6 +186,8 @@ pub(super) async fn metrics(
     Ok(Json(
         json!({"active_in_project":active,"process":{"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
         "requests_in_flight":96-m.requests.available_permits(),"durable_acks":m.commits.load(Relaxed),"publish_us_total":m.commit_us.load(Relaxed),
+        "durable_phases":{"acquire":m.acquire.snapshot(),"begin":m.begin.snapshot(),
+            "write":m.write.snapshot(),"commit":m.commit.snapshot()},
         "event_inserts":m.event_inserts.load(Relaxed),"transient_queued":app.hub.queued(),
         "ws_send_ns_total":m.send_ns.load(Relaxed),"ws_send_failures":m.send_failures.load(Relaxed),
         "ws_delivered":m.delivered.load(Relaxed),"lagged":m.lag.load(Relaxed),"rate_denied":m.denied.load(Relaxed)}}),
@@ -200,6 +241,14 @@ async fn prune(db: &PgPool, retention: Option<i32>) -> sqlx::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase_deadline_is_strict_and_counts_each_sample() {
+        let phase = Phase::default();
+        phase.observe(Duration::from_millis(25));
+        phase.observe(Duration::from_micros(25001));
+        assert_eq!(phase.snapshot(), json!({"total_us":50001,"over_25ms":1}));
+    }
+
     #[test]
     fn failed_send_does_not_count_as_delivery() {
         let m = Limits::default();

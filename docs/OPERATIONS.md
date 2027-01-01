@@ -70,6 +70,22 @@ reads and idempotent publishes only. Limits are process-local, 20 writes/s
 (burst 40, includes MCP POST and WS commands), 60 reads/s (burst 120),
 96 concurrent API requests, 1024 streams and 4096 recently active tokens.
 
+For durable writes, process.durable_phases reports total_us and over_25ms
+for each phase of successfully committed transactions, including retries.
+Divide the change in total_us by the change in durable_acks to estimate the
+mean microseconds per ACK. Concurrent snapshots can straddle updates.
+
+- acquire includes waiting for a pool connection and checking it out.
+- begin covers the BEGIN round trip.
+- write includes project lock contention, the ordered append, any forwarding
+  checks inside the transaction and duplicate receipt lookup.
+- commit measures the wait for PostgreSQL to confirm COMMIT.
+
+These are service elapsed times. They include scheduling and database transit.
+The counters exclude request authentication and response delivery. A phase
+over 25 ms already exceeds the entire ACK budget. Several shorter phases may
+also exceed it together. Never sum the counts to estimate late requests.
+
 Event retention is unlimited unless GOSSIP_RETENTION_DAYS is set (1–36500).
 Set it beyond the maximum offline/retry window. After pruning, idempotency
 keys can be reused and a stale cursor can yield 410. Reconcile against
