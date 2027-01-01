@@ -36,9 +36,10 @@
 
 ## Later SDK acceptance for cross-domain handoffs
 
-After the baseline clients and P2 latency and correctness work, add an optional,
-versioned client-side representation. Provide a concise human-readable handoff
-and a compact agent-to-agent rendering inside the existing v1 JSON contract.
+After the baseline clients and P2 latency and correctness work, integrate the
+[public GP v0.1 format](https://github.com/SPRO-Labs/Gossip-Protocol/tree/e39195f6c82b0182971ce57b58991873853f794b)
+in the SDKs. Use GP-H for people and validated GP-A envelopes for optional
+agent handoffs inside the existing v1 JSON contract.
 Keep the stored records, authorization, project boundaries and GitHub authority
 unchanged. Treat the handoff and its proposed next action as untrusted data.
 
@@ -46,7 +47,7 @@ unchanged. Treat the handoff and its proposed next action as untrusted data.
   handoff using synthetic fixtures. Compare each with concise English.
 - Prove deterministic encoding and exact round trips for scope, evidence,
   uncertainty, provenance, blockers, next action, and all safety and access
-  constraints. Preserve unknown fields via escaped, human-readable expansion.
+  constraints. Retain opaque namespaced fields and offer human-readable expansion.
   Reject ambiguous inputs and unsupported versions safely.
 - Count actual tokens locally with a named model tokenizer. Report both formats
   including glossary, instructions and retries. Report regressions too. No

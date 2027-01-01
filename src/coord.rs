@@ -63,7 +63,7 @@ pub(super) async fn context(app: &App, a: &Agent, mut q: memory::Search) -> Resu
         },
     )
     .await?;
-    let recent:Vec<Value>=sqlx::query_scalar("SELECT event FROM envelopes WHERE project=$1 AND channel='project' ORDER BY seq DESC LIMIT 5")
+    let recent:Vec<Value>=sqlx::query_scalar("SELECT event FROM envelopes WHERE project=$1 AND channel='project' AND capability IS NULL ORDER BY seq DESC LIMIT 5")
         .bind(&a.project).fetch_all(&app.db).await?;
     Ok(json!({"agents":agents,"memories":memories,"recent":recent,"untrusted":true}))
 }

@@ -99,3 +99,11 @@ Revoke credentials and invalidate leases issued after the snapshot. Advance
 fence and event sequences beyond all previously issued values before reuse
 of a restored production namespace. A snapshot alone cannot recover later
 commits. Use WAL archiving and test point-in-time recovery where required.
+
+## Filter upgrade
+
+Migration 0006 rebuilds the offsets primary key to include kind and capability.
+Back up first and allow time for an exclusive table lock. Stop older binaries
+before migrating. They cannot upsert the new key and their unfiltered reads
+would include targeted traffic. Restore the matching backup with the prior
+binary if rollback is required.

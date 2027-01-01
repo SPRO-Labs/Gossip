@@ -39,7 +39,12 @@ struct Checks {
 impl Feed {
     // Collect only sockets already waiting to deliver. Seal the batch before
     // querying so a later event can never join an in-flight or cached decision.
-    async fn authorize_delivery(&self, db: &PgPool, a: &Agent) -> Result<()> {
+    async fn authorize_delivery(
+        &self,
+        db: &PgPool,
+        a: &Agent,
+        selection: &Selection,
+    ) -> Result<()> {
         let batch = {
             let mut pending = self.pending.lock().unwrap();
             // Drop abandoned registrations if all waiters were cancelled
@@ -67,7 +72,7 @@ impl Feed {
                     std::mem::take(&mut *pending).hashes
                 };
                 let rows = sqlx::query_as::<_, Agent>(
-                    "SELECT project,agent,channels,token_hash FROM agents
+                    "SELECT project,agent,channels,token_hash,capabilities FROM agents
                      WHERE project=$1 AND token_hash=ANY($2) AND NOT revoked",
                 )
                 .bind(&a.project)
@@ -85,7 +90,8 @@ impl Feed {
         let now = agents
             .get(&a.token_hash)
             .ok_or(Error(StatusCode::UNAUTHORIZED))?;
-        validate_identity(a, now)
+        validate_identity(a, now)?;
+        selection.check_capability(now)
     }
 }
 
@@ -150,6 +156,7 @@ pub(super) struct Publish {
     project: String,
     channel: String,
     kind: String,
+    capability: Option<String>,
     body: Value,
     #[serde(default)]
     refs: Vec<Ref>,
@@ -213,7 +220,11 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
     }
     refs(&p.refs)?;
     check(name(&p.kind) && p.body.is_object() && p.body.to_string().len() <= 16384)?;
-    let payload = json!({"kind":p.kind,"body":p.body,"refs":p.refs});
+    let mut payload = json!({"kind":p.kind,"body":p.body,"refs":p.refs});
+    if let Some(capability) = p.capability {
+        check(name(&capability))?;
+        payload["capability"] = json!(capability);
+    }
     let feed = app.hub.feed(&a.project);
     if !p.durable {
         check(p.idempotency_key.is_none())?;
@@ -261,7 +272,64 @@ pub(super) struct Inbox {
     pub after: i64,
     pub limit: Option<i64>,
     pub channel: Option<String>,
+    kind: Option<String>,
+    capability: Option<String>,
 }
+
+#[derive(Default)]
+struct Selection {
+    channels: Vec<String>,
+    kind: Option<String>,
+    capability: Option<String>,
+}
+impl Selection {
+    fn new(
+        a: &Agent,
+        mut channels: Vec<String>,
+        kind: Option<String>,
+        capability: Option<String>,
+    ) -> Result<Self> {
+        allowed(a, &channels)?;
+        check(kind.as_deref().is_none_or(name) && capability.as_deref().is_none_or(name))?;
+        channels.sort();
+        channels.dedup();
+        let selection = Self {
+            channels,
+            kind,
+            capability,
+        };
+        selection.check_capability(a)?;
+        Ok(selection)
+    }
+    fn check_capability(&self, a: &Agent) -> Result<()> {
+        ensure(
+            self.capability
+                .as_ref()
+                .is_none_or(|c| a.capabilities.contains(c)),
+            StatusCode::FORBIDDEN,
+        )
+    }
+    fn matches(&self, event: &Value) -> bool {
+        self.channels.iter().any(|c| event["channel"] == *c)
+            && self.kind.as_ref().is_none_or(|k| event["kind"] == *k)
+            && self.capability.as_deref() == event["capability"].as_str()
+    }
+    async fn saved_cursor(&self, db: &PgPool, a: &Agent) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT cursor FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3
+                AND kind=coalesce($4,'') AND capability=coalesce($5,'')",
+        )
+        .bind(&a.project)
+        .bind(&a.agent)
+        .bind(&self.channels)
+        .bind(&self.kind)
+        .bind(&self.capability)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(0))
+    }
+}
+
 async fn history(
     State(app): State<App>,
     Extension(a): Extension<Agent>,
@@ -272,13 +340,13 @@ async fn history(
 pub(super) async fn inbox(app: &App, a: &Agent, q: Inbox) -> Result<Value> {
     a.scope(&q.project)?;
     let channels = q.channel.map(|c| vec![c]).unwrap_or_else(|| readable(a));
-    allowed(a, &channels)?;
-    validate_cursor(app, a, &channels, q.after).await?;
+    let selection = Selection::new(a, channels, q.kind, q.capability)?;
+    validate_cursor(app, a, &selection, q.after).await?;
     Ok(Value::Array(
-        page(app, a, &channels, q.after, q.limit.unwrap_or(50)).await?,
+        page(app, a, &selection, q.after, q.limit.unwrap_or(50)).await?,
     ))
 }
-async fn validate_cursor(app: &App, a: &Agent, channels: &[String], cursor: i64) -> Result<()> {
+async fn validate_cursor(app: &App, a: &Agent, selection: &Selection, cursor: i64) -> Result<()> {
     if cursor == 0 {
         return Ok(());
     }
@@ -288,11 +356,14 @@ async fn validate_cursor(app: &App, a: &Agent, channels: &[String], cursor: i64)
         .await?;
     ensure(cursor > floor, StatusCode::GONE)?;
     let valid = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM events WHERE project=$1 AND channel=ANY($2) AND seq=$3)",
+        "SELECT EXISTS(SELECT FROM envelopes WHERE project=$1 AND channel=ANY($2) AND seq=$3
+         AND ($4::text IS NULL OR kind=$4) AND capability IS NOT DISTINCT FROM $5)",
     )
     .bind(&a.project)
-    .bind(channels)
+    .bind(&selection.channels)
     .bind(cursor)
+    .bind(&selection.kind)
+    .bind(&selection.capability)
     .fetch_one(&app.db)
     .await?;
     ensure(valid, StatusCode::FORBIDDEN)
@@ -300,7 +371,7 @@ async fn validate_cursor(app: &App, a: &Agent, channels: &[String], cursor: i64)
 async fn page(
     app: &App,
     a: &Agent,
-    channels: &[String],
+    selection: &Selection,
     cursor: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
@@ -310,13 +381,16 @@ async fn page(
     let rows: Vec<(i64, Option<Value>)> = sqlx::query_as(
         "SELECT p.pruned_through, batch.event FROM projects p LEFT JOIN LATERAL (
             SELECT seq,event FROM envelopes WHERE project=p.project AND channel=ANY($2)
-            AND seq>$3 ORDER BY seq LIMIT $4
+            AND seq>$3 AND ($5::text IS NULL OR kind=$5) AND capability IS NOT DISTINCT FROM $6
+            ORDER BY seq LIMIT $4
         ) batch ON true WHERE p.project=$1 ORDER BY batch.seq",
     )
     .bind(&a.project)
-    .bind(channels)
+    .bind(&selection.channels)
     .bind(cursor)
     .bind(limit)
+    .bind(&selection.kind)
+    .bind(&selection.capability)
     .fetch_all(&app.db)
     .await?;
     ensure(
@@ -326,8 +400,8 @@ async fn page(
     Ok(rows.into_iter().filter_map(|(_, event)| event).collect())
 }
 
-async fn acknowledge(app: &App, a: &Agent, channels: &[String], seq: i64) -> Result<()> {
-    validate_cursor(app, a, channels, seq).await?;
+async fn acknowledge(app: &App, a: &Agent, selection: &Selection, seq: i64) -> Result<()> {
+    validate_cursor(app, a, selection, seq).await?;
     // Never silently evict an offline consumer's last acknowledged position.
     // Serialize new channel sets for this principal to enforce the storage cap.
     let mut tx = app.db.begin().await?;
@@ -337,17 +411,20 @@ async fn acknowledge(app: &App, a: &Agent, channels: &[String], seq: i64) -> Res
         .fetch_one(&mut *tx)
         .await?;
     let result = sqlx::query(
-        "INSERT INTO offsets(project,agent,channels,cursor)
-         SELECT $1,$2,$3,$4 WHERE
-            EXISTS(SELECT FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3)
+        "INSERT INTO offsets(project,agent,channels,cursor,kind,capability)
+         SELECT $1,$2,$3,$4,coalesce($5,''),coalesce($6,'') WHERE
+            EXISTS(SELECT FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3
+                AND kind=coalesce($5,'') AND capability=coalesce($6,''))
             OR (SELECT count(*) FROM offsets WHERE project=$1 AND agent=$2)<128
-         ON CONFLICT(project,agent,channels) DO UPDATE
+         ON CONFLICT(project,agent,channels,kind,capability) DO UPDATE
          SET updated_at=now(),cursor=greatest(offsets.cursor,excluded.cursor)",
     )
     .bind(&a.project)
     .bind(&a.agent)
-    .bind(channels)
+    .bind(&selection.channels)
     .bind(seq)
+    .bind(&selection.kind)
+    .bind(&selection.capability)
     .execute(&mut *tx)
     .await?;
     ensure(result.rows_affected() == 1, StatusCode::CONFLICT)?;
@@ -403,6 +480,8 @@ enum Frame {
         project: String,
         channels: Vec<String>,
         cursor: Option<i64>,
+        kind: Option<String>,
+        capability: Option<String>,
     },
     Unsubscribe,
     Heartbeat,
@@ -419,22 +498,22 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     let mut changes = feed.changes.subscribe();
     let mut rx: Option<broadcast::Receiver<Arc<Value>>> = None;
     let mut timer = interval(Duration::from_secs(5));
-    let mut channels = Vec::<String>::new();
+    let mut selection = Selection::default();
     let mut cursor = 0;
     let mut pending = false;
     while !*stop.borrow() {
         tokio::select! {
             _=stop.changed()=>break,
             _=timer.tick()=>{}
-            _=changes.changed(),if !channels.is_empty()=>{}
+            _=changes.changed(),if !selection.channels.is_empty()=>{}
             item=async { rx.as_mut().unwrap().recv().await },if rx.is_some()=>{
                 let Ok(v)=item else{
                     app.limits.lag.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     write(ws,json!({"type":"lagged","reconnect":true,"cursor":cursor})).await?;
                     break
                 };
-                if channels.iter().any(|c|v["channel"]==*c){
-                    feed.authorize_delivery(&app.db,a).await?;
+                if selection.matches(&v){
+                    feed.authorize_delivery(&app.db,a,&selection).await?;
                     deliver(app,ws,&v).await?;
                 }
                 continue
@@ -447,23 +526,22 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                     _=>break
                 };
                 app.limits.charge(a,true)?;
-                current(app,a).await?;
+                let reader = current(app,a).await?;
+                selection.check_capability(&reader)?;
                 match serde_json::from_str(&text).map_err(|_|Error(StatusCode::BAD_REQUEST))?{
-                    Frame::Subscribe{project,channels:mut next,cursor:from}=>{
-                        a.scope(&project)?;allowed(a,&next)?;
-                        next.sort();next.dedup();
+                    Frame::Subscribe{project,channels,cursor:from,kind,capability}=>{
+                        a.scope(&project)?;
+                        selection=Selection::new(&reader,channels,kind,capability)?;
                         cursor=match from{
                             Some(n)=>n,
-                            None=>sqlx::query_scalar("SELECT cursor FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3")
-                                .bind(&a.project).bind(&a.agent).bind(&next).fetch_optional(&app.db).await?.unwrap_or(0)
+                            None=>selection.saved_cursor(&app.db,a).await?,
                         };
-                        validate_cursor(app,a,&next,cursor).await?;
-                        channels=next;
+                        validate_cursor(app,a,&selection,cursor).await?;
                         rx=Some(feed.transient.subscribe());
 
                         write(ws,json!({"type":"subscribed","cursor":cursor})).await?;
                     }
-                    Frame::Unsubscribe=>{rx=None;channels.clear();write(ws,json!({"type":"unsubscribed"})).await?;}
+                    Frame::Unsubscribe=>{rx=None;selection=Selection::default();write(ws,json!({"type":"unsubscribed"})).await?;}
                     Frame::Heartbeat=>{
                         sqlx::query("UPDATE agents SET seen=now() WHERE project=$1 AND agent=$2").bind(&a.project).bind(&a.agent).execute(&app.db).await?;
                         write(ws,json!({"type":"pong"})).await?;
@@ -473,18 +551,19 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                         write(ws,json!({"type":"published","receipt":receipt})).await?;
                     }
                     Frame::Ack{seq}=>{
-                        check(seq>0&&seq<=cursor&&!channels.is_empty())?;
-                        acknowledge(app,a,&channels,seq).await?;
+                        check(seq>0&&seq<=cursor&&!selection.channels.is_empty())?;
+                        acknowledge(app,a,&selection,seq).await?;
                         write(ws,json!({"type":"acked","seq":seq})).await?;
                     }
                 }
             }
             _=std::future::ready(()),if pending=>{}
         }
-        current(app, a).await?;
+        let reader = current(app, a).await?;
+        selection.check_capability(&reader)?;
         pending = false;
-        if !channels.is_empty() {
-            let rows = page(app, a, &channels, cursor, 16).await?;
+        if !selection.channels.is_empty() {
+            let rows = page(app, a, &selection, cursor, 16).await?;
             pending = rows.len() == 16;
             for event in rows {
                 deliver(app, ws, &event).await?;
@@ -494,9 +573,10 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     }
     Ok(())
 }
-pub(super) async fn current(app: &App, a: &Agent) -> Result<()> {
+pub(super) async fn current(app: &App, a: &Agent) -> Result<Agent> {
     let now = identify(app, &a.token_hash).await?;
-    validate_identity(a, &now)
+    validate_identity(a, &now)?;
+    Ok(now)
 }
 fn validate_identity(a: &Agent, now: &Agent) -> Result<()> {
     ensure(
