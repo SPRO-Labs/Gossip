@@ -244,3 +244,52 @@ Both candidate 100k runs met the 50 ms p95 target. Median paired latency
 changed by at most 0.126 ms and sampled RSS rose by at most 400 KiB.
 Paired p99 was higher in all three runs, particularly in the first pair.
 These short shared-host measurements cannot rule out a tail regression.
+
+### Paced durable writes and restart replay, 2027-01-01
+
+Run `scripts/bench --clients 100 --bytes 1024 --samples 1000 --rows 10000`.
+The harness schedules durable publishes at fixed intervals, keeping at most
+min(16, clients) jobs outstanding. A late start keeps its original due time.
+The scheduler catches up when workers become free. This can produce bursts.
+The rate is completed ACKs divided by time from the first deadline through
+the last response. It includes time waiting for workers.
+
+- `durable_dispatch` measures delay from scheduled time until the client
+  starts the HTTP call, including scheduling and worker contention.
+- `durable_http` preserves the request-to-ACK measurement, including client
+  serialization and response parsing.
+- `durable_scheduled_ack` measures each ACK from its original scheduled time.
+  This includes backlogs hidden by timing HTTP calls alone. Compute percentiles
+  directly on this series. Adding component percentiles gives a different result.
+
+The service must return a durable receipt with a unique positive sequence
+and matching string ID. After SIGKILL, the client reads ordered pages through
+an empty final page. It matches each sequence to the original publisher,
+project, channel, kind and numbered fixed-size body, even when requests
+commit out of submission order. The final check also requires untrusted
+records. Run `python3 tests/test_durable_bench.py` for synthetic delays,
+malformed receipts, duplicate IDs and corrupt or incomplete replay.
+
+The runs below used service `3c57b57` on the release loopback setup above,
+with fsync and synchronous_commit on. Each scheduled 1,000 writes targeting
+250/s after closing the 100 subscribers. All latency columns show p50 / p95 /
+p99 in ms. RSS and CPU are service snapshots after the durable phase.
+
+| Run | Dispatch | HTTP ACK | Scheduled ACK | ACKs/s | RSS KiB | CPU % | Restart and replay ms |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 38.908 / 611.730 / 655.923 | 32.169 / 150.964 / 354.964 | 110.776 / 678.894 / 721.273 | 224.1 | 24,864 | 15.9 | 92.263 |
+| 2 | 0.681 / 60.143 / 86.507 | 5.682 / 86.417 / 144.554 | 6.458 / 129.192 / 156.651 | 249.9 | 24,528 | 10.7 | 110.606 |
+| 3 | 0.735 / 2.024 / 2.622 | 4.657 / 25.050 / 41.195 | 5.631 / 25.980 / 41.405 | 249.4 | 10,784 | 16.2 | 174.621 |
+
+All three runs missed 25 ms p99, even when counting HTTP alone.
+The driver fell behind most in run 1. Run 3 still missed with little
+dispatch delay. These samples include client, host and database overhead.
+Profile pool wait, project locking and commit latency separately before
+attributing the slowdown. Keep fsync, synchronous commit and ordering intact.
+
+All 3,000 ACKs matched replay after forced service restart, with zero request
+errors. Run 3 additionally checked the untrusted flag and page shape.
+The preceding closed-loop fanout phases each delivered 100,000 frames with
+zero observed lag or socket failures. Last-reader p99 was 57.408, 20.378
+and 25.793 ms at 97.0, 157.7 and 133.9 broadcasts/s respectively. The LAN
+target remains unverified.
