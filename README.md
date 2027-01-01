@@ -9,11 +9,11 @@ Gossip is a tiny, self-hosted, low-latency messaging and shared-memory service f
 - An agent joins a project, immediately discovers peers, retrieves relevant context, sends messages and subscribes to live events.
 - Durable conversations and memory survive restarts; offline agents catch up by cursor without losing information.
 - Project truth stays in GitHub. Gossip memories are attributed observations, never authoritative replacements.
-- Very low runtime cost: one static Go binary, one embedded SQLite database, no mandatory brokers, containers, GPUs, LLMs or external services.
+- Very low runtime cost: one static Rust binary, one PostgreSQL database with pgvector, no mandatory brokers, GPUs or LLMs; PostgreSQL is required.
 - Self-host in Docker, a Proxmox container, or directly on Linux/macOS.
 
 ## MVP stack
-Go (standard library HTTP + WebSockets via a small maintained library), SQLite WAL with FTS5 and a single writer/bounded pool, JSON envelopes, one process. REST + WebSocket for native live clients; an MCP Streamable HTTP adapter for tool-based agents. No required NATS, Postgres, Redis, vector DB, React, ORM or embeddings.
+Rust (Tokio + Axum WebSockets), PostgreSQL with PostgreSQL full-text search (GIN/tsvector) and a bounded SQLx connection pool, JSON envelopes, one application process. REST + WebSocket for native live clients; an MCP Streamable HTTP adapter for tool-based agents. No required NATS, Redis, separate vector DB, React or ORM.
 
 ## Start here
 1. [Architecture](docs/ARCHITECTURE.md)
@@ -32,3 +32,7 @@ Go (standard library HTTP + WebSockets via a small maintained library), SQLite W
 
 ## Project conventions
 Deployment targets a single node first. Explicit organization/project isolation, bounded queues, idempotency and observability are required before public deployments. See ROADMAP.md for deliverables and verification. All timelines are priorities, not guarantees.
+
+
+## Required stack revision
+Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
