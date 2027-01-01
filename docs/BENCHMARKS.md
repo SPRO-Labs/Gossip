@@ -330,3 +330,57 @@ in aggregate. The second candidate exceeded both baseline p99 values.
 Only one run came in under 25 ms p99. The reduction in calls is repeatable,
 but the measurements cannot establish a sustained tail improvement.
 All 4,000 receipts matched after forced restart with zero request errors.
+
+### Independently paced WebSocket fanout, 2027-01-01
+
+Each command runs a separate synthetic loopback trial. The overload case
+can exit nonzero. Keep its JSON output, including the failure row.
+
+```sh
+scripts/bench --clients 100 --samples 100 --paced-rate 100
+scripts/bench --clients 100 --samples 250 --paced-rate 250
+scripts/bench --clients 100 --samples 1000 --paced-rate 1000
+```
+
+Each agent subscribes before timing starts, uses the same socket for sending
+and reading, and takes turns publishing 1 KiB numbered ephemeral messages.
+One asyncio task schedules sends without waiting for receipts or reader
+completion. Each reader checks sender, project, channel, kind, trust flag,
+exact body and uniqueness. Different publishers can arrive out of order.
+The driver and service share a host. Dispatch includes Python scheduling
+delays, and reader times include JSON decoding. This mode measures neither
+an isolated service nor LAN latency.
+
+Use 1, 10 or 100 agents. The rate is bounded by 1,000/s and 18/s per agent.
+Each run schedules up to 1,000 broadcasts over at most ten seconds, with five
+additional seconds for draining. WebSocket flow control can delay a send.
+Failures, incomplete delivery, missing receipts, lag or mismatched counts
+fail the trial. CI exercises a small delivery check without a timing threshold.
+
+- An attempt starts immediately before sending, even if the socket then
+  closes. A receipt indicates that the service accepted an ephemeral publish.
+- A complete broadcast reached every reader. Percentiles for last-reader
+  latency use only complete broadcasts. The two clocks start at actual send
+  and scheduled send respectively. The missed-deadline count includes every
+  incomplete or unsent broadcast. Only complete trials report throughput.
+- Unobserved frames count attempts times readers minus observed deliveries.
+  This includes failed attempts. It cannot establish loss after acceptance.
+
+The same release setup as above ran service `526c224` with 100 readers.
+All times are in ms. CPU and RSS were sampled after the trial.
+
+| Target/s | Attempted | Receipts | Frames | Complete | Late or incomplete | Scheduled p50 / p95 / p99 | RSS KiB | CPU % |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| 100 | 100 | 100 | 10,000 | 100 | 6 | 5.379 / 10.427 / 17.393 | 24,384 | 26.3 |
+| 250 | 250 | 250 | 25,000 | 250 | 16 | 3.643 / 12.359 / 17.709 | 25,216 | 48.4 |
+| 1,000 | 157 | 99 | 1,896 | 16 | 999 | 39.798 / 118.260 / 118.260 | 19,312 | 0.0 |
+
+The two complete trials delivered 100.3 and 250.0 broadcasts/s. Actual-send
+p99 was 15.784 and 15.049 ms respectively. A preliminary 250/s run also
+overloaded, completing just 85 broadcasts. Results vary under shared load.
+
+The 1,000/s run failed. Dispatch p99 was 0.775 ms for the 157 attempts.
+The service recorded 100 lagged readers. There were 141 incomplete attempts,
+843 unsent broadcasts and 13,804 unobserved frames after attempts. The
+16 completions are a biased subset. CPU sampled after timeout does not
+describe peak load. The 10 ms target remains unmet.

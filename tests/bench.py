@@ -35,7 +35,19 @@ parser.add_argument(
     action="store_true",
     help="alternate two equal capability groups during ephemeral fanout",
 )
+parser.add_argument(
+    "--paced-rate",
+    type=int,
+    help="run only numbered WebSocket fanout at this many scheduled broadcasts/s",
+)
 args = parser.parse_args()
+if args.paced_rate is not None:
+    if args.filtered or args.profile or args.extras or args.clients == 1000:
+        parser.error("paced fanout runs separately with 1, 10 or 100 agents")
+    if args.bytes != 1024 or not 1 <= args.paced_rate <= min(1000, 18 * args.clients):
+        parser.error("use 1 KiB and a positive rate up to min(1000, 18 per agent)")
+    if args.samples > args.paced_rate * 10:
+        parser.error("limit each paced trial to ten seconds")
 if args.filtered and args.clients not in (10, 100):
     parser.error("--filtered requires 10 or 100 clients")
 if args.extras and args.clients not in (10, 100):
@@ -159,6 +171,18 @@ class Bench(Service):
         event = {"project": P, "channel": "project", "kind": "bench", "body": body}
         if args.clients == 1000:
             asyncio.run(self.idle())
+            return
+        if args.paced_rate is not None:
+            from paced import Fanout
+
+            trial = Fanout(event, args.clients, args.samples, args.paced_rate)
+            result = asyncio.run(trial.run(self))
+            usage = self.usage()
+            report(**result, **usage)
+            assert not result["failures"] and result["complete"] == args.samples
+            assert result["receipts"] == args.samples
+            assert usage["ws_delivered"] == args.samples * args.clients
+            assert not usage["lagged"] and not usage["ws_send_failures"]
             return
         groups = ("audit", "read")
         if args.filtered:
