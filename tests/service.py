@@ -83,6 +83,68 @@ class Service(unittest.TestCase):
         except HTTPError as e:
             self.assertEqual(e.code, status, path)
 
+    def stream(self, who):
+        from websockets.sync.client import connect
+        return connect(self.url.replace("http:", "ws:") + "/v1/stream",
+                       additional_headers={"Authorization":"Bearer "+self.tokens[who]} if who else {},
+                       proxy=None, close_timeout=1)
+
+    def test_events(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from websockets.exceptions import InvalidStatus
+        with self.assertRaises(InvalidStatus):
+            self.stream(None)
+        path = "/v1/events"
+        def send(i):
+            return self.api(path,dict(project=P,channel="project",kind="message",body={"n":i}),
+                            **{"Idempotency-Key":"item-"+str(i)})["seq"]
+        query = path+"?project="+P
+        def frame(ws):
+            return json.loads(ws.recv(timeout=4))
+        subscribe = dict(type="subscribe",project=P,channels=["project"])
+        for who in ("eve","limited","carl"):
+            self.api(query+"&channel=project",who=who,status=403)
+            with self.stream(who) as ws:
+                ws.send(json.dumps(subscribe))
+                self.assertEqual(frame(ws)["status"],403)
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(len(set(pool.map(send,[0]*4))),1)
+            with self.stream("bob") as ws:
+                writes=[pool.submit(send,i) for i in range(1,22)]
+                ws.send(json.dumps(subscribe))
+                self.assertEqual(frame(ws)["type"],"subscribed")
+                ids=sorted([send(0)]+[w.result() for w in writes])
+                self.assertEqual([frame(ws)["event"]["seq"] for _ in ids],ids)
+                ws.send(json.dumps(dict(type="ack",seq=ids[-1])))
+                self.assertEqual(frame(ws)["type"],"acked")
+                ws.send(json.dumps(dict(type="unsubscribe")))
+                self.assertEqual(frame(ws)["type"],"unsubscribed")
+        last=send(23)
+        self.stop(crash=True)
+        self.start()
+        self.assertEqual(last,send(23))
+        self.assertEqual([e["seq"] for e in self.api(query)],ids+[last])
+        self.api(query+"&after=99999999",status=403)
+        self.api(query+"&limit=201",status=400)
+        self.api(path,dict(project=P,channel="project",kind="message",body={},idempotency_key="item-0"),status=409)
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(subscribe))
+            self.assertEqual(frame(ws)["cursor"],ids[-1])
+            self.assertEqual(frame(ws)["event"]["seq"],last)
+            evt=dict(project=P,channel="project",kind="note",body={"text":"hello"},durable=False)
+            with self.stream("alice") as sender:
+                sender.send(json.dumps(dict(type="publish",event=evt)))
+                self.assertFalse(frame(sender)["receipt"]["durable"])
+            self.assertEqual(frame(ws)["event"]["sender"],"alice")
+            self.sql("UPDATE agents SET revoked=true WHERE agent='bob'")
+            ws.send(json.dumps(dict(type="heartbeat")))
+            self.assertEqual(frame(ws)["status"],401)
+            self.sql("UPDATE agents SET revoked=false WHERE agent='bob'")
+        dm=self.api(path,dict(evt,channel="dm:bob",durable=True,idempotency_key="dm"))
+        self.api(query+"&channel=dm:bob",status=403)
+        self.api(query+"&after="+str(dm["seq"]),status=403)
+        self.assertEqual(self.api(query+"&channel=dm:bob",who="bob")[0]["seq"],dm["seq"])
+
     def test_identity(self):
         self.api("/healthz", who=None)
         self.api("/readyz", who=None)

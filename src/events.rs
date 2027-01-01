@@ -1,0 +1,388 @@
+use super::*;
+use axum::extract::{
+    WebSocketUpgrade,
+    ws::{Message, WebSocket},
+};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, broadcast},
+    time::{interval, timeout},
+};
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/v1/events", get(history).post(send))
+        .route("/v1/stream", get(upgrade))
+}
+
+// Durable notifications are hints. Every catch-up reads the ordered log.
+struct Feed {
+    changes: watch::Sender<()>,
+    transient: broadcast::Sender<Arc<Value>>,
+}
+pub(super) struct Hub {
+    feeds: Mutex<HashMap<String, Weak<Feed>>>,
+    slots: Arc<Semaphore>,
+}
+impl Default for Hub {
+    fn default() -> Self {
+        Self {
+            feeds: Mutex::default(),
+            slots: Arc::new(Semaphore::new(1024)),
+        }
+    }
+}
+impl Hub {
+    fn feed(&self, project: &str) -> Arc<Feed> {
+        let mut feeds = self.feeds.lock().unwrap();
+        if let Some(f) = feeds.get(project).and_then(Weak::upgrade) {
+            return f;
+        }
+        feeds.retain(|_, f| f.strong_count() > 0);
+        let feed = Arc::new(Feed {
+            changes: watch::channel(()).0,
+            transient: broadcast::channel(64).0,
+        });
+        feeds.insert(project.into(), Arc::downgrade(&feed));
+        feed
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Ref {
+    kind: String,
+    pub url: String,
+}
+pub(super) fn refs(items: &[Ref]) -> Result<()> {
+    check(
+        items.len() <= 10
+            && items.iter().all(|r| {
+                name(&r.kind)
+                    && r.url.len() <= 1024
+                    && r.url.starts_with("https://")
+                    && !r.url.chars().any(char::is_control)
+            }),
+    )
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Publish {
+    project: String,
+    channel: String,
+    kind: String,
+    body: Value,
+    #[serde(default)]
+    refs: Vec<Ref>,
+    #[serde(default = "yes")]
+    durable: bool,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+fn yes() -> bool {
+    true
+}
+
+fn readable(a: &Agent) -> Vec<String> {
+    a.channels
+        .iter()
+        .map(|c| {
+            if c == "direct" {
+                format!("dm:{}", a.agent)
+            } else {
+                c.clone()
+            }
+        })
+        .collect()
+}
+fn allowed(a: &Agent, channels: &[String]) -> Result<()> {
+    check(!channels.is_empty() && channels.len() <= 32)?;
+    let grants = readable(a);
+    ensure(
+        channels.iter().all(|c| grants.contains(c)),
+        StatusCode::FORBIDDEN,
+    )
+}
+async fn send(
+    State(app): State<App>,
+    Extension(a): Extension<Agent>,
+    h: HeaderMap,
+    Json(mut p): Json<Publish>,
+) -> Result<Json<Value>> {
+    if let Some(k) = h.get("idempotency-key") {
+        check(p.idempotency_key.is_none())?;
+        p.idempotency_key = Some(
+            k.to_str()
+                .map_err(|_| Error(StatusCode::BAD_REQUEST))?
+                .into(),
+        );
+    }
+    publish(&app, &a, p).await.map(Json)
+}
+pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
+    a.scope(&p.project)?;
+    if let Some(to) = p.channel.strip_prefix("dm:") {
+        check(name(to))?;
+        a.grant("direct")?;
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM agents WHERE project=$1 AND agent=$2 AND NOT revoked AND 'direct'=ANY(channels))")
+            .bind(&a.project).bind(to).fetch_one(&app.db).await?;
+        ensure(exists, StatusCode::FORBIDDEN)?;
+    } else {
+        check(name(&p.channel) && p.channel != "direct")?;
+        a.grant(&p.channel)?;
+    }
+    refs(&p.refs)?;
+    check(name(&p.kind) && p.body.is_object() && p.body.to_string().len() <= 16384)?;
+    let payload = json!({"kind":p.kind,"body":p.body,"refs":p.refs});
+    let feed = app.hub.feed(&a.project);
+    if !p.durable {
+        check(p.idempotency_key.is_none())?;
+        let mut event = payload;
+        event["v"] = json!(1);
+        event["sender"] = json!(a.agent);
+        event["project"] = json!(a.project);
+        event["channel"] = json!(p.channel);
+        event["untrusted"] = json!(true);
+        let _ = feed.transient.send(Arc::new(event));
+        return Ok(json!({"durable":false}));
+    }
+    let key = p.idempotency_key.ok_or(Error(StatusCode::BAD_REQUEST))?;
+    check((1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))?;
+    let mut tx = app.db.begin().await?;
+    // Sequence allocation alone doesn't imply commit order. Lock before allocating.
+    sqlx::query("SELECT FROM projects WHERE project=$1 FOR UPDATE")
+        .bind(&a.project)
+        .fetch_one(&mut *tx)
+        .await?;
+    let seq=sqlx::query_scalar::<_,i64>("INSERT INTO events(project,sender,channel,idem,payload) VALUES($1,$2,$3,$4,$5) ON CONFLICT(project,sender,idem) DO NOTHING RETURNING seq")
+        .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(&key).bind(&payload).fetch_optional(&mut *tx).await?;
+    let id = if let Some(seq) = seq {
+        sqlx::query("UPDATE projects SET head=$2 WHERE project=$1")
+            .bind(&a.project)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        seq
+    } else {
+        sqlx::query_scalar("SELECT seq FROM events WHERE project=$1 AND sender=$2 AND channel=$3 AND idem=$4 AND payload=$5")
+            .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
+    };
+    tx.commit().await?;
+    feed.changes.send_replace(());
+    Ok(json!({"durable":true,"seq":id,"id":id.to_string()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Inbox {
+    pub project: String,
+    #[serde(default)]
+    pub after: i64,
+    pub limit: Option<i64>,
+    pub channel: Option<String>,
+}
+async fn history(
+    State(app): State<App>,
+    Extension(a): Extension<Agent>,
+    Query(q): Query<Inbox>,
+) -> Result<Json<Value>> {
+    inbox(&app, &a, q).await.map(Json)
+}
+pub(super) async fn inbox(app: &App, a: &Agent, q: Inbox) -> Result<Value> {
+    a.scope(&q.project)?;
+    let channels = q.channel.map(|c| vec![c]).unwrap_or_else(|| readable(a));
+    allowed(a, &channels)?;
+    validate_cursor(app, a, &channels, q.after).await?;
+    Ok(Value::Array(
+        page(app, a, &channels, q.after, q.limit.unwrap_or(50)).await?,
+    ))
+}
+async fn validate_cursor(app: &App, a: &Agent, channels: &[String], cursor: i64) -> Result<()> {
+    if cursor == 0 {
+        return Ok(());
+    }
+    let valid = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM events WHERE project=$1 AND channel=ANY($2) AND seq=$3)",
+    )
+    .bind(&a.project)
+    .bind(channels)
+    .bind(cursor)
+    .fetch_one(&app.db)
+    .await?;
+    ensure(valid, StatusCode::FORBIDDEN)
+}
+async fn page(
+    app: &App,
+    a: &Agent,
+    channels: &[String],
+    cursor: i64,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    check((1..=200).contains(&limit))?;
+    Ok(sqlx::query_scalar("SELECT event FROM envelopes WHERE project=$1 AND channel=ANY($2) AND seq>$3 ORDER BY seq LIMIT $4")
+        .bind(&a.project).bind(channels).bind(cursor).bind(limit).fetch_all(&app.db).await?)
+}
+
+async fn upgrade(
+    State(app): State<App>,
+    Extension(a): Extension<Agent>,
+    ws: WebSocketUpgrade,
+) -> Result<Response> {
+    let slot = app
+        .hub
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS))?;
+    Ok(ws
+        .max_message_size(81920)
+        .max_frame_size(81920)
+        .on_upgrade(move |mut socket| async move {
+            let _slot = slot;
+            if let Err(e) = session(&app, &a, &mut socket).await {
+                let _ = write(&mut socket, json!({"type":"error","status":e.0.as_u16()})).await;
+            }
+        }))
+}
+async fn write(ws: &mut WebSocket, v: Value) -> Result<()> {
+    ensure(
+        matches!(
+            timeout(
+                Duration::from_secs(2),
+                ws.send(Message::Text(v.to_string().into()))
+            )
+            .await,
+            Ok(Ok(()))
+        ),
+        StatusCode::REQUEST_TIMEOUT,
+    )
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Frame {
+    Subscribe {
+        project: String,
+        channels: Vec<String>,
+        cursor: Option<i64>,
+    },
+    Unsubscribe,
+    Heartbeat,
+    Publish {
+        event: Publish,
+    },
+    Ack {
+        seq: i64,
+    },
+}
+async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
+    let mut stop = app.stop.subscribe();
+    let feed = app.hub.feed(&a.project);
+    let mut changes = feed.changes.subscribe();
+    let mut rx = feed.transient.subscribe();
+    let mut timer = interval(Duration::from_secs(5));
+    let mut channels = Vec::<String>::new();
+    let mut cursor = 0;
+    let mut pending = false;
+    while !*stop.borrow() {
+        tokio::select! {
+            _=stop.changed()=>break,
+            _=timer.tick()=>{}
+            _=changes.changed(),if !channels.is_empty()=>{}
+            item=rx.recv(),if !channels.is_empty()=>{
+                let Ok(v)=item else{
+                    write(ws,json!({"type":"lagged","reconnect":true,"cursor":cursor})).await?;
+                    break
+                };
+                if channels.iter().any(|c|v["channel"]==*c){
+                    current(app,a).await?;
+                    write(ws,json!({"type":"event","event":*v})).await?;
+                }
+                continue
+            }
+            input=ws.recv()=>{
+                let Some(Ok(frame))=input else{break};
+                let text=match frame{
+                    Message::Text(text)=>text,
+                    Message::Ping(_)|Message::Pong(_)=>continue,
+                    _=>break
+                };
+                current(app,a).await?;
+                match serde_json::from_str(&text).map_err(|_|Error(StatusCode::BAD_REQUEST))?{
+                    Frame::Subscribe{project,channels:mut next,cursor:from}=>{
+                        a.scope(&project)?;allowed(a,&next)?;
+                        next.sort();next.dedup();
+                        cursor=match from{
+                            Some(n)=>n,
+                            None=>sqlx::query_scalar("SELECT cursor FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3")
+                                .bind(&a.project).bind(&a.agent).bind(&next).fetch_optional(&app.db).await?.unwrap_or(0)
+                        };
+                        validate_cursor(app,a,&next,cursor).await?;
+                        channels=next;
+                        rx=feed.transient.subscribe();
+
+                        write(ws,json!({"type":"subscribed","cursor":cursor})).await?;
+                    }
+                    Frame::Unsubscribe=>{channels.clear();write(ws,json!({"type":"unsubscribed"})).await?;}
+                    Frame::Heartbeat=>{
+                        sqlx::query("UPDATE agents SET seen=now() WHERE project=$1 AND agent=$2").bind(&a.project).bind(&a.agent).execute(&app.db).await?;
+                        write(ws,json!({"type":"pong"})).await?;
+                    }
+                    Frame::Publish{event}=>{
+                        let receipt=publish(app,a,event).await?;
+                        write(ws,json!({"type":"published","receipt":receipt})).await?;
+                    }
+                    Frame::Ack{seq}=>{
+                        check(seq>0&&seq<=cursor&&!channels.is_empty())?;
+                        validate_cursor(app,a,&channels,seq).await?;
+                        sqlx::query("INSERT INTO offsets VALUES($1,$2,$3,$4) ON CONFLICT(project,agent,channels) DO UPDATE SET cursor=greatest(offsets.cursor,excluded.cursor)")
+                            .bind(&a.project).bind(&a.agent).bind(&channels).bind(seq).execute(&app.db).await?;
+                        write(ws,json!({"type":"acked","seq":seq})).await?;
+                    }
+                }
+            }
+            _=std::future::ready(()),if pending=>{}
+        }
+        current(app, a).await?;
+        pending = false;
+        if !channels.is_empty() {
+            let rows = page(app, a, &channels, cursor, 16).await?;
+            pending = rows.len() == 16;
+            for event in rows {
+                cursor = event["seq"].as_i64().unwrap();
+                write(ws, json!({"type":"event","event":event})).await?;
+            }
+        }
+    }
+    Ok(())
+}
+async fn current(app: &App, a: &Agent) -> Result<()> {
+    let now = identify(app, &a.token_hash).await?;
+    ensure(
+        now.project == a.project && now.agent == a.agent && now.channels == a.channels,
+        StatusCode::FORBIDDEN,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_reader_observes_lag_and_cannot_expand_ring() {
+        let hub = Hub::default();
+        let feed = hub.feed("example/project");
+        let mut stalled = feed.transient.subscribe();
+        for i in 0..1000 {
+            feed.transient.send(Arc::new(json!(i))).unwrap();
+        }
+        assert_eq!(feed.transient.len(), 64);
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(936))
+        ));
+    }
+}

@@ -25,3 +25,27 @@ Starting guardrails: 16 KiB event body, 32 KiB memory, 10 refs, 32 subscriptions
 
 ## Required stack revision
 Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
+
+## Native wire details
+
+A token identifies a single agent and canonical project. A grant named
+`direct` allows sending to `dm:agent` inside that project and reading only
+your own inbox. Other channels require exact grants. POST /v1/events takes
+project, channel, kind, body (object), optional refs, and durable (default
+true). Durable writes require Idempotency-Key or idempotency_key, unique per
+project and sender. A changed retry returns 409. Ephemeral sends omit the
+key and have no replay. Treat all payloads as untrusted.
+
+Connect to /v1/stream with a bearer header. Send
+`{"type":"subscribe","project":"org/repo","channels":["project"],"cursor":0}`.
+Each subscription replaces the prior set. Omit cursor to resume the saved
+acknowledgment for this exact channel set. Expect subscribed, then event
+frames containing event. Persist the application effect before sending
+`{"type":"ack","seq":123}`. Deduplicate durable IDs. Send publish with an
+event object, heartbeat to refresh presence, or unsubscribe. A lagged frame
+or any disconnect requires reconnect from the last processed durable
+cursor. Each stream reads 16 durable rows at a time, with a 64-slot
+project broadcast ring for transient traffic and a two-second send timeout.
+Live wakeups are coalesced hints and a periodic rescan covers missed hints.
+HTTP history supports one optional channel, after and limit (1–200).
+Nonzero cursors must name a visible event in the requested scope.

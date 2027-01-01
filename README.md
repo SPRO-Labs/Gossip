@@ -40,7 +40,7 @@ Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvecto
 ## Running the service
 
 Use Rust 1.90+ on Linux or macOS. Run `cargo build --locked` and
-`cargo test --workspace`. Run `python3 tests/service.py` for a disposable
+`cargo test --workspace`. Run `scripts/test` (requires uv) for a disposable
 Docker integration test using pgvector/pgvector:pg17 and loopback ephemeral
 ports. It ignores any ambient database URL.
 
