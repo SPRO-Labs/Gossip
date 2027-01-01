@@ -119,8 +119,8 @@ impl Hub {
     pub(super) fn new(pool_size: u32) -> Self {
         Self {
             feeds: Mutex::default(),
-            // One writer and at most one successor waiting for the row lock.
-            writers_per_project: (pool_size as usize / 2).clamp(1, 2),
+            // Limit queued row locks to half the pool and bound larger pools too.
+            writers_per_project: (pool_size as usize / 2).clamp(1, 4),
             slots: Arc::new(Semaphore::new(MAX_SOCKETS)),
         }
     }

@@ -835,11 +835,11 @@ class Service(unittest.TestCase):
             self.assertTrue(select.select([db.stdout], [], [], 5)[0])
             self.assertEqual(db.stdout.readline().strip(), P)
             try:
-                writes = [workers.submit(publish, i) for i in range(2)]
+                writes = [workers.submit(publish, i) for i in range(4)]
                 deadline = time.monotonic() + 2
-                while blocked() != 2:
+                while blocked() != 4:
                     self.assertLess(time.monotonic(), deadline)
-                writes.extend(workers.submit(publish, i) for i in range(2, 5))
+                writes.append(workers.submit(publish, 4))
                 revoked = [workers.submit(publish, i, "bob", P, 401) for i in range(5, 7)]
                 revoked.append(workers.submit(publish, 7, "alice", P, 403, "dm:bob"))
                 for _ in range(30):
@@ -848,7 +848,7 @@ class Service(unittest.TestCase):
                         break
                     time.sleep(.02)
                 self.assertEqual(stats["requests_in_flight"], 9)
-                self.assertEqual(blocked(), 2)
+                self.assertEqual(blocked(), 4)
                 self.assertTrue(publish(8, "eve", "other/gossip")["durable"])
                 self.sql("UPDATE agents SET revoked=true WHERE agent='bob'")
             finally:

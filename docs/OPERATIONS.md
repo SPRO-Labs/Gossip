@@ -88,8 +88,8 @@ The counters exclude request authentication and response delivery. A phase
 over 25 ms already exceeds the entire ACK budget. Several shorter phases may
 also exceed it together. Never sum the counts to estimate late requests.
 
-A single project's durable writes may hold at most two connections per
-process, or one when GOSSIP_POOL is 2 or 3. Multiple busy projects, reads
+A single project's durable transactions may hold up to half of GOSSIP_POOL
+rounded down, capped at four connections per process. Multiple busy projects, reads
 and other database work can still saturate the pool. Retry timed-out
 publishes with the original idempotency key and payload.
 
