@@ -73,3 +73,9 @@ PostgreSQL database. Local integration tests create their own database.
 Run `scripts/bench` for an isolated release benchmark. See the
 [measured results and reproduction commands](docs/BENCHMARKS.md#reproducing-the-release-measurements)
 for load, replay, outage, and slow-reader scenarios.
+
+## Agent clients
+
+Use the [Python, TypeScript and Rust SDKs](sdk/README.md) for scoped native
+HTTP calls and live subscriptions. Run `scripts/test-sdks` for the three-agent
+demo. It requires the normal test prerequisites plus Node.js 22+ and npm.
