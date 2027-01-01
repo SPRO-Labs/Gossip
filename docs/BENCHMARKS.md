@@ -127,3 +127,40 @@ If fanout still dominates, an optional notifier could carry project-scoped
 high-water marks only. Subscribers would reauthorize and replay from the
 same durable log. Keep inference asynchronous and evaluate filtered recall
 by model and tenant before selecting any alternative vector backend.
+
+### Batched ephemeral authorization, 2027-01-01
+
+Compared baseline `6e5fe95` and batched `8e1c4b7` on the same loopback setup
+described above. Run `scripts/bench --clients 100 --samples 250 --rows 10000 --profile`
+on each revision, then repeat in reverse order. The profile counts both
+individual and batched identity queries, including publisher lookups, the
+metrics sample and periodic checks. Each run delivered 25,000 frames with 1 KiB JSON bodies
+without observed lag or send failure. The table follows execution order.
+
+| Revision | Broadcasts/s | Last reader p50 / p95 / p99 ms | Identity queries | RSS KiB | CPU % | Durable ACK p99 ms | ACKs/s |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 33.0 | 22.687 / 73.910 / 139.680 | 25,351 | 23,664 | 27.9 | 27.464 | 249.6 |
+| Batched | 208.7 | 4.470 / 6.051 / 12.416 | 783 | 24,208 | 38.6 | 104.435 | 249.7 |
+| Batched | 217.0 | 4.455 / 5.696 / 9.699 | 787 | 24,896 | 42.1 | 28.932 | 244.6 |
+| Baseline | 36.1 | 21.082 / 60.243 / 182.948 | 25,351 | 23,632 | 31.3 | 23.714 | 249.8 |
+
+Fanout used fewer database round trips in both pairs. The CPU and RSS
+snapshots during fanout were higher. A shorter 100-sample profile measured
+10,101 versus 309 identity queries and 51.020 versus 6.718 ms last-reader
+p99. The closed-loop Python client cannot demonstrate 1,000 broadcasts/s
+on a LAN. One longer batched run also exceeded 10 ms at the lower rate.
+
+The separate durable phase closes all subscribers before writing. Both
+250-sample batched runs missed the 25 ms target and had worse tail latency
+than their baselines. The 100-sample runs measured 6.645 ms baseline and
+4.715 ms batched durable p99. This change leaves the commit path intact.
+The source of the variation remains unresolved. Profile commit and pool
+waits separately before drawing conclusions about durable latency.
+All runs recovered every acknowledged ID after forced restart.
+
+The 10-client 16 KiB extras command above also passed. The stalled socket
+reached 64 sampled slots, timed out once and left zero queued frames after
+400 successful publishes. Direct ephemeral delivery p99 was 93.592 ms in
+30 samples. Direct durable delivery p99 was 16.307 ms. These small samples
+include the sender's wait for its receipt and cannot establish a direct
+delivery latency guarantee.
