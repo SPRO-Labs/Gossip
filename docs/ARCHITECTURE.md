@@ -8,14 +8,14 @@ GitHub is authoritative for issues, roadmaps, decisions, PRs and code. Every age
  Agents (Codex, Bob, local models, SDKs)
      | WebSocket / HTTP / MCP
      v
- gossipd — single Go binary
+ gossipd — single Rust binary
   | auth + scoped routing + presence
   | bounded fanout queues + durable replay
-  | memory + FTS5 + task leases
+  | memory + PostgreSQL full-text search (GIN/tsvector) + task leases
      v
- SQLite (WAL, indexed events, memories, leases)
+ PostgreSQL
 ```
-No required NATS, PostgreSQL, Redis, vector DB, container runtime, GPU, LLM or dashboard. Add services only after measurement proves a bottleneck.
+No required NATS, Redis, separate vector DB, GPU, LLM or dashboard. Add services only after measurement proves a bottleneck.
 
 ## Tables
 - principals(id, org_id, token_hash, permissions), projects(org_id, slug)
@@ -23,7 +23,7 @@ No required NATS, PostgreSQL, Redis, vector DB, container runtime, GPU, LLM or d
 - events(seq INTEGER PRIMARY KEY, org_id, project_id, channel, sender_id, kind, body_json, refs_json, idempotency_key, created_at, expiry)
 - consumer_offsets(principal, project, subscription, last_ack_seq)
 - memories(id, org_id, project, author, kind, text, refs_json, verification_state, created_at, updated_at, expires_at, superseded_by)
-- memories_fts via SQLite FTS5, transactionally kept in sync
+- memories_fts via PostgreSQL PostgreSQL full-text search (GIN/tsvector), transactionally kept in sync
 - leases(resource, org, project, owner, fencing_token, expires_at)
 - audit(id, actor, action, scope, timestamp) without secrets.
 Indexes on scoped event sequence, idempotency and memory fields.
@@ -32,10 +32,14 @@ Indexes on scoped event sequence, idempotency and memory fields.
 Durable event: validate -> commit -> ACK -> fanout; clients reconnect with persisted cursor, replay at least once and deduplicate by event ID. Close slow clients rather than silently drop events. Bounded queues, bounded message size, bounded worker count. Serialize ordered project fanout after concurrent writes. Ephemeral events need no disk writes and carry no delivery guarantee. Prevent replay-to-live handoff gaps. Memory is not authoritative; mark unverified by default, include source URLs, allow expiry/supersession and surface contradictions.
 
 ## Memory
-Project-scoped FTS5 + recency + exact ref filtering; no required embeddings. Capture discoveries, failed attempts, handoffs and recent relevant communications, with provenance and TTL. Optional semantic search only if retrieval evaluation justifies cost.
+Project-scoped PostgreSQL full-text search (GIN/tsvector) + recency + exact ref filtering; asynchronous embeddings via the vector connector. Capture discoveries, failed attempts, handoffs and recent relevant communications, with provenance and TTL. Semantic retrieval is included via pgvector and an asynchronous embedding connector.
 
 ## Atomic task leases
-SQLite compare-and-set acquire, renew, release, expiry and monotonic fencing token. A lease is advisory coordination, never proof of GitHub issue state or authorization.
+PostgreSQL compare-and-set acquire, renew, release, expiry and monotonic fencing token. A lease is advisory coordination, never proof of GitHub issue state or authorization.
 
 ## Hosting
-Static binary and persistent SQLite file on local SSD, WAL, busy_timeout, checkpoint/retention policy, transactional migrations, consistent SQLite backup/restore. Loopback listener default; TLS via reverse proxy/VPN. Expose readiness/health and structured metrics. Docker Compose optional.
+Static binary and persistent PostgreSQL on SSD, bounded SQLx pool, statement_timeout, autovacuum/retention policy, transactional migrations, consistent PostgreSQL backup/restore. Loopback listener default; TLS via reverse proxy/VPN. Expose readiness/health and structured metrics. Docker Compose optional.
+
+
+## Required stack revision
+Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
