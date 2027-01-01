@@ -38,6 +38,15 @@ impl Default for Hub {
     }
 }
 impl Hub {
+    pub(super) fn queued(&self) -> usize {
+        self.feeds
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|feed| feed.transient.len())
+            .sum()
+    }
     fn feed(&self, project: &str) -> Arc<Feed> {
         let mut feeds = self.feeds.lock().unwrap();
         if let Some(f) = feeds.get(project).and_then(Weak::upgrade) {
@@ -174,7 +183,7 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
             .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
     };
     tx.commit().await?;
-    app.limits.commit(start);
+    app.limits.commit(start, seq.is_some());
     feed.changes.send_replace(());
     Ok(json!({"durable":true,"seq":id,"id":id.to_string()}))
 }
@@ -231,8 +240,61 @@ async fn page(
     limit: i64,
 ) -> Result<Vec<Value>> {
     check((1..=200).contains(&limit))?;
-    Ok(sqlx::query_scalar("SELECT event FROM envelopes WHERE project=$1 AND channel=ANY($2) AND seq>$3 ORDER BY seq LIMIT $4")
-        .bind(&a.project).bind(channels).bind(cursor).bind(limit).fetch_all(&app.db).await?)
+    // Read the retention floor and this page from the same snapshot. A live
+    // stream can fall behind while the previous page is still being sent.
+    let rows: Vec<(i64, Option<Value>)> = sqlx::query_as(
+        "SELECT p.pruned_through, batch.event FROM projects p LEFT JOIN LATERAL (
+            SELECT seq,event FROM envelopes WHERE project=p.project AND channel=ANY($2)
+            AND seq>$3 ORDER BY seq LIMIT $4
+        ) batch ON true WHERE p.project=$1 ORDER BY batch.seq",
+    )
+    .bind(&a.project)
+    .bind(channels)
+    .bind(cursor)
+    .bind(limit)
+    .fetch_all(&app.db)
+    .await?;
+    ensure(
+        cursor == 0 || rows.first().is_some_and(|(floor, _)| cursor > *floor),
+        StatusCode::GONE,
+    )?;
+    Ok(rows.into_iter().filter_map(|(_, event)| event).collect())
+}
+
+async fn acknowledge(app: &App, a: &Agent, channels: &[String], seq: i64) -> Result<()> {
+    validate_cursor(app, a, channels, seq).await?;
+    // Never silently evict an offline consumer's last acknowledged position.
+    // Serialize new channel sets for this principal to enforce the storage cap.
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT FROM agents WHERE project=$1 AND agent=$2 FOR UPDATE")
+        .bind(&a.project)
+        .bind(&a.agent)
+        .fetch_one(&mut *tx)
+        .await?;
+    let result = sqlx::query(
+        "INSERT INTO offsets(project,agent,channels,cursor)
+         SELECT $1,$2,$3,$4 WHERE
+            EXISTS(SELECT FROM offsets WHERE project=$1 AND agent=$2 AND channels=$3)
+            OR (SELECT count(*) FROM offsets WHERE project=$1 AND agent=$2)<128
+         ON CONFLICT(project,agent,channels) DO UPDATE
+         SET updated_at=now(),cursor=greatest(offsets.cursor,excluded.cursor)",
+    )
+    .bind(&a.project)
+    .bind(&a.agent)
+    .bind(channels)
+    .bind(seq)
+    .execute(&mut *tx)
+    .await?;
+    ensure(result.rows_affected() == 1, StatusCode::CONFLICT)?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn deliver(app: &App, ws: &mut WebSocket, event: &Value) -> Result<()> {
+    let start = std::time::Instant::now();
+    let result = write(ws, json!({"type":"event","event":event})).await;
+    app.limits.delivery(start, result.is_ok());
+    result
 }
 
 async fn upgrade(
@@ -308,8 +370,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                 };
                 if channels.iter().any(|c|v["channel"]==*c){
                     current(app,a).await?;
-                    write(ws,json!({"type":"event","event":*v})).await?;
-                    app.limits.delivered.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    deliver(app,ws,&v).await?;
                 }
                 continue
             }
@@ -348,9 +409,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                     }
                     Frame::Ack{seq}=>{
                         check(seq>0&&seq<=cursor&&!channels.is_empty())?;
-                        validate_cursor(app,a,&channels,seq).await?;
-                        sqlx::query("INSERT INTO offsets(project,agent,channels,cursor) VALUES($1,$2,$3,$4) ON CONFLICT(project,agent,channels) DO UPDATE SET updated_at=now(),cursor=greatest(offsets.cursor,excluded.cursor)")
-                            .bind(&a.project).bind(&a.agent).bind(&channels).bind(seq).execute(&app.db).await?;
+                        acknowledge(app,a,&channels,seq).await?;
                         write(ws,json!({"type":"acked","seq":seq})).await?;
                     }
                 }
@@ -363,11 +422,8 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             let rows = page(app, a, &channels, cursor, 16).await?;
             pending = rows.len() == 16;
             for event in rows {
-                app.limits
-                    .delivered
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                deliver(app, ws, &event).await?;
                 cursor = event["seq"].as_i64().unwrap();
-                write(ws, json!({"type":"event","event":event})).await?;
             }
         }
     }
@@ -392,7 +448,7 @@ mod tests {
         for i in 0..1000 {
             feed.transient.send(Arc::new(json!(i))).unwrap();
         }
-        assert_eq!(feed.transient.len(), 64);
+        assert_eq!(hub.queued(), 64);
         assert!(matches!(
             stalled.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(936))

@@ -48,7 +48,12 @@ cursor. Each stream reads 16 durable rows at a time, with a 64-slot
 project broadcast ring for transient traffic and a two-second send timeout.
 Live wakeups are coalesced hints and a periodic rescan covers missed hints.
 HTTP history supports one optional channel, after and limit (1–200).
-Nonzero cursors must name a visible event in the requested scope.
+Nonzero cursors must name a visible event in the requested scope. A 410
+response or stream error indicates a cursor at or below the retention
+boundary. This also applies to saved offsets and ongoing replay. Reconcile
+missing history before explicitly starting at zero. Acknowledgments for
+new channel sets return 409 once the agent has 128 saved sets. Existing
+sets still accept acknowledgments.
 
 POST /v1/memories takes project, kind, text, optional refs and ttl_seconds
 (1–31536000). Read /v1/memories/{id}, or search /v1/memories with project

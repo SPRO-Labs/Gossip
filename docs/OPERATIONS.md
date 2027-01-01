@@ -55,7 +55,13 @@ Start with GOSSIP_POOL=8 (2–64). Budget PostgreSQL connections for operators
 and backups. Pool acquisition times out after 3 s, statements after 4 s.
 Track /metrics with a metrics-granted bearer. Compare deltas for durable_acks,
 publish_us_total, ws_delivered, lagged and rate_denied. RSS is KiB on Linux,
-null elsewhere. Counters reset at restart. Investigate high pool utilization
+null elsewhere. Counters reset at restart. event_inserts counts committed
+new events, while durable_acks includes successful retries. transient_queued
+counts retained slots across the process's broadcast rings. Divide the change
+in ws_send_ns_total by the change in ws_delivered for mean server-side
+serialization and socket-send time in nanoseconds. This excludes network
+transit and client processing. ws_send_failures counts failed or timed-out
+event sends separately. Investigate high pool utilization
 before increasing the limit. Overload returns 429. Use jittered retry for
 reads and idempotent publishes only. Limits are process-local, 20 writes/s
 (burst 40, includes MCP POST and WS commands), 60 reads/s (burst 120),
@@ -65,10 +71,14 @@ Event retention is unlimited unless GOSSIP_RETENTION_DAYS is set (1–36500).
 Set it beyond the maximum offline/retry window. After pruning, idempotency
 keys can be reused and a stale cursor can yield 410. Reconcile against
 an archive before requesting retained history from zero. Expired memories
-are hidden immediately. Every 30 seconds the service prunes up to 512 expired
+are hidden immediately. Each pass prunes up to 512 expired
 memories, 512 day-old expired leases and 512 audit entries older than 90
-days. Configured retention also prunes up to 2048 events and 512 old cursor
-rows per pass. This is not a disk quota. Monitor backlog and capacity.
+days. Configured retention also prunes up to 2048 events per pass. Full
+batches trigger another pass in 250 ms. Otherwise the service checks every
+30 seconds. Saved offsets survive pruning so offline agents can detect gaps.
+Each agent can save 128 distinct channel sets. A new set beyond that limit
+returns 409 on ack. Archive and remove obsolete sets administratively only
+after reconciling the affected clients. Monitor backlog and disk capacity.
 Non-expiring memories persist. Embedding outages leave lexical lookup usable.
 
 ## Recovery drill
