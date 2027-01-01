@@ -44,7 +44,13 @@ async fn serve() -> Result<(), &'static str> {
             Ok(())
         })).connect(&env::var("DATABASE_URL").map_err(|_|"DATABASE_URL")?).await.map_err(|_|"database connection")?;
     sqlx::migrate!().run(&db).await.map_err(|_| "migration")?;
-    let app = App::new(db.clone());
+    let mut app = App::new(db.clone());
+    app.vector = gossip::vector::Connector::config()?.map(std::sync::Arc::new);
+    let worker = app.vector.clone().map(|worker| {
+        let pool = db.clone();
+        let stop = app.stop.subscribe();
+        tokio::spawn(async move { worker.run(&pool, stop).await })
+    });
     if ready(State(app.clone())).await != StatusCode::OK {
         return Err("database readiness");
     }
@@ -65,6 +71,9 @@ async fn serve() -> Result<(), &'static str> {
         })
         .await
         .map_err(|_| "http")?;
+    if let Some(worker) = worker {
+        worker.await.map_err(|_| "embedding worker")?;
+    }
     db.close().await;
     Ok(())
 }

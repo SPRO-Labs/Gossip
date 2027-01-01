@@ -59,3 +59,9 @@ to true to disable a token or replace the digest to rotate it. Use
 `Authorization: Bearer …` for native clients. POST /v1/agents/join with
 `{"project":"org/repo","capabilities":["rust"]}`, then GET
 /v1/agents?project=org/repo. Browser origins are rejected.
+
+Run `scripts/test Service.test_events Service.test_memory Service.test_vector`
+for the synthetic two-agent demonstration including cursor recovery after
+SIGKILL, inert issue references and local provider outage/reindex recovery.
+The provider is a deterministic test double. See [wire details](docs/PROTOCOL.md)
+for optional embedding configuration.
