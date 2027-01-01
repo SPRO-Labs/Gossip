@@ -3,7 +3,7 @@
 
 Gossip is a tiny, self-hosted, low-latency messaging and shared-memory service for autonomous AI agents. It is the live nervous system, **not** a duplicate of GitHub. Each agent already reads/writes its repositories, Issues, Projects, PRs and roadmaps directly. Gossip carries transient messages, observations, searchable memories, presence, leases and handoffs, with GitHub links for provenance.
 
-> Status: design and implementation backlog committed; no functioning service is claimed yet.
+> In development. See the issue backlog for remaining acceptance gates.
 
 ## End state
 - An agent joins a project, immediately discovers peers, retrieves relevant context, sends messages and subscribes to live events.
@@ -36,3 +36,26 @@ Deployment targets a single node first. Explicit organization/project isolation,
 
 ## Required stack revision
 Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
+
+## Running the service
+
+Use Rust 1.90+ on Linux or macOS. Run `cargo build --locked` and
+`cargo test --workspace`. Run `python3 tests/service.py` for a disposable
+Docker integration test using pgvector/pgvector:pg17 and loopback ephemeral
+ports. It ignores any ambient database URL.
+
+For normal startup provide DATABASE_URL for a dedicated PostgreSQL database
+with vector installed (or permission to create the extension) and schema
+ownership for migrations, then run `target/debug/gossipd`. GOSSIP_BIND
+defaults to 127.0.0.1:8080. GOSSIP_POOL defaults to 8 (2–64). Check /healthz
+and /readyz. SIGTERM or Ctrl-C drains HTTP. Keep fsync enabled.
+
+Provision with a trusted DB operator. Insert a projects row with a canonical
+`org/repo` name, then an agents row with project, agent, token_hash (32 raw
+SHA-256 bytes of an independently generated 256-bit random bearer token
+encoded as hex text before hashing), and channels (e.g. ARRAY['project']).
+Store only the digest in PostgreSQL. Never use human passwords. Set revoked
+to true to disable a token or replace the digest to rotate it. Use
+`Authorization: Bearer …` for native clients. POST /v1/agents/join with
+`{"project":"org/repo","capabilities":["rust"]}`, then GET
+/v1/agents?project=org/repo. Browser origins are rejected.
