@@ -29,11 +29,12 @@ pub struct App {
 }
 impl App {
     pub fn new(db: PgPool) -> Self {
+        let hub = Arc::new(events::Hub::new(db.options().get_max_connections()));
         Self {
             db,
             vector: None,
             limits: Arc::default(),
-            hub: Arc::default(),
+            hub,
             stop: watch::channel(false).0,
         }
     }
@@ -91,12 +92,12 @@ fn digest(headers: &HeaderMap) -> Result<Vec<u8>> {
         .ok_or(Error(StatusCode::UNAUTHORIZED))?;
     Ok(Sha256::digest(token).to_vec())
 }
-async fn identify(app: &App, hash: &[u8]) -> Result<Agent> {
+async fn identify(db: impl sqlx::PgExecutor<'_>, hash: &[u8]) -> Result<Agent> {
     sqlx::query_as(
         "SELECT project,agent,channels,token_hash,capabilities FROM agents WHERE token_hash=$1 AND NOT revoked",
     )
     .bind(hash)
-    .fetch_optional(&app.db)
+    .fetch_optional(db)
     .await?
     .ok_or(Error(StatusCode::UNAUTHORIZED))
 }

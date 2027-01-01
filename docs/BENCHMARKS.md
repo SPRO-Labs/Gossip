@@ -471,3 +471,52 @@ project lock waits and SQL execution together. The measurements cannot
 attribute contention to the lock alone. Dispatch also fell behind, and
 shared host load varied. These samples establish neither a sustained SSD
 result nor a speedup from instrumentation.
+
+### Project writer contention, 2027-01-01
+
+On the same release setup with eight pool connections, an external
+transaction held one synthetic project's row with SELECT FOR UPDATE.
+Eight concurrent HTTP writes targeted that project. After 350 ms, the
+probe counted blocked append statements in pg_stat_activity, timed a
+durable HTTP write to another project, then rolled back the blocker.
+
+- Main `02af0e7` had eight blocked statements. The unrelated write returned
+  HTTP 503 after 3,003.474 ms.
+- Candidate `dbed5f7` had two blocked statements. The unrelated write
+  committed in 5.714 ms.
+- Candidate `4fd59c4` had four blocked statements. The unrelated write
+  committed in 6.236 ms. All three probes confirmed the eight original
+  writes committed after release.
+
+Run `scripts/test Service.test_write_contention` for the regression test.
+It waits for four blocked writers, adds four more requests, checks the other
+project can commit and revokes a sender who is also a direct recipient.
+It verifies five original writes succeed and three queued writes are denied.
+The timing probe above kept all grants intact. These observations cover
+one busy project. Multiple projects can still fill the pool.
+
+For single-project load, repeat the durable-only profile above with
+`02af0e7` as the baseline. Each row represents 1,000 scheduled writes of
+1 KiB at 250/s with 100 agents and 16 workers. Times are in ms. Admission
+and checkout columns count phase durations over 25 ms. Checkout includes
+queued identity rechecks. Main had no admission phase.
+
+| Build | Dispatch p99 | HTTP p99 | Scheduled p50 / p95 / p99 | ACKs/s | Admission | Checkout | RSS KiB | CPU % |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Main A | 2.045 | 10.694 | 4.016 / 5.358 / 12.711 | 250.0 | — | 0 | 10,416 | 14.9 |
+| Two A | 2.048 | 31.340 | 4.067 / 6.984 / 32.138 | 250.0 | 5 | 0 | 10,656 | 19.6 |
+| Two B | 44.985 | 95.508 | 4.350 / 75.759 / 108.786 | 249.9 | 107 | 2 | 10,768 | 17.4 |
+| Main B | 9.459 | 74.075 | 4.197 / 14.348 / 75.276 | 250.0 | — | 3 | 10,976 | 14.9 |
+| Four C | 2.122 | 9.725 | 4.040 / 5.161 / 10.696 | 250.0 | 0 | 0 | 11,328 | 17.9 |
+| Main C | 16.050 | 78.919 | 4.168 / 14.038 / 80.486 | 250.0 | — | 7 | 10,688 | 15.5 |
+| Main D | 2.061 | 45.945 | 4.176 / 10.169 / 47.412 | 250.0 | — | 3 | 11,680 | 19.3 |
+| Four D | 2.089 | 23.347 | 4.195 / 9.965 / 23.955 | 249.6 | 0 | 0 | 10,368 | 15.3 |
+
+All 8,000 receipts matched replay after forced service restart. Rows follow
+run order. Two and Four identify the per-project permit limits on `dbed5f7`
+and `4fd59c4` respectively. With two permits, both trials had higher p99
+than their paired baselines. Four preserved capacity for the other project
+and no individual admission exceeded 25 ms in these two trials. Keep the
+four-permit cap for the default pool. Shared host load varied and each run
+scheduled only four seconds of traffic. This does not prove a repeatable
+latency gain or satisfy the sustained SSD or LAN requirements.

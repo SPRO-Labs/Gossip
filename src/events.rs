@@ -24,6 +24,7 @@ pub fn routes() -> Router<App> {
 
 // Durable notifications are hints. Every catch-up reads the ordered log.
 struct Feed {
+    writers: Semaphore,
     changes: watch::Sender<()>,
     transient: broadcast::Sender<Arc<Transient>>,
     pending: Mutex<Checks>,
@@ -111,17 +112,19 @@ impl Feed {
 
 pub(super) struct Hub {
     feeds: Mutex<HashMap<String, Weak<Feed>>>,
+    writers_per_project: usize,
     slots: Arc<Semaphore>,
 }
-impl Default for Hub {
-    fn default() -> Self {
+impl Hub {
+    pub(super) fn new(pool_size: u32) -> Self {
         Self {
             feeds: Mutex::default(),
+            // Limit queued row locks to half the pool and bound larger pools too.
+            writers_per_project: (pool_size as usize / 2).clamp(1, 4),
             slots: Arc::new(Semaphore::new(MAX_SOCKETS)),
         }
     }
-}
-impl Hub {
+
     pub(super) fn queued(&self) -> usize {
         self.feeds
             .lock()
@@ -138,6 +141,7 @@ impl Hub {
         }
         feeds.retain(|_, f| f.strong_count() > 0);
         let feed = Arc::new(Feed {
+            writers: Semaphore::new(self.writers_per_project),
             changes: watch::channel(()).0,
             transient: broadcast::channel(64).0,
             pending: Mutex::default(),
@@ -324,15 +328,25 @@ async fn send(
     }
     publish(&app, &a, p).await.map(Json)
 }
+async fn check_recipient(db: impl sqlx::PgExecutor<'_>, project: &str, to: &str) -> Result<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM agents WHERE project=$1 AND agent=$2
+         AND NOT revoked AND 'direct'=ANY(channels))",
+    )
+    .bind(project)
+    .bind(to)
+    .fetch_one(db)
+    .await?;
+    ensure(exists, StatusCode::FORBIDDEN)
+}
+
 pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
     let start = std::time::Instant::now();
     a.scope(&p.project)?;
     if let Some(to) = p.channel.strip_prefix("dm:") {
         check(name(to))?;
         a.grant("direct")?;
-        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM agents WHERE project=$1 AND agent=$2 AND NOT revoked AND 'direct'=ANY(channels))")
-            .bind(&a.project).bind(to).fetch_one(&app.db).await?;
-        ensure(exists, StatusCode::FORBIDDEN)?;
+        check_recipient(&app.db, &a.project, to).await?;
     } else {
         check(name(&p.channel) && p.channel != "direct")?;
         a.grant(&p.channel)?;
@@ -379,8 +393,34 @@ async fn store(
     start: std::time::Instant,
 ) -> Result<Value> {
     check((1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))?;
-    let acquire = Instant::now();
-    let mut connection = app.db.acquire().await?;
+    let feed = app.hub.feed(&a.project);
+    let admission = Instant::now();
+    // Keep excess writers out of the pool, within the existing checkout budget.
+    let (_permit, acquire, mut connection) =
+        timeout(app.db.options().get_acquire_timeout(), async {
+            let (permit, queued) = match feed.writers.try_acquire() {
+                Ok(permit) => (permit, false),
+                Err(_) => (
+                    feed.writers
+                        .acquire()
+                        .await
+                        .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE))?,
+                    true,
+                ),
+            };
+            let acquire = Instant::now();
+            let mut connection = app.db.acquire().await?;
+            if queued {
+                let now = identify(&mut *connection, &a.token_hash).await?;
+                validate_identity(a, &now)?;
+                if let Some(to) = channel.strip_prefix("dm:") {
+                    check_recipient(&mut *connection, &a.project, to).await?;
+                }
+            }
+            Ok::<_, Error>((permit, acquire, connection))
+        })
+        .await
+        .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE))??;
     let begin = Instant::now();
     let mut tx = connection.begin().await?;
     let write = Instant::now();
@@ -431,10 +471,13 @@ async fn store(
     };
     let commit = Instant::now();
     tx.commit().await?;
-    app.limits
-        .commit(start, seq.is_some(), [acquire, begin, write, commit]);
+    app.limits.commit(
+        start,
+        seq.is_some(),
+        [admission, acquire, begin, write, commit],
+    );
     if seq.is_some() {
-        app.hub.feed(&a.project).changes.send_replace(());
+        feed.changes.send_replace(());
     }
     Ok(json!({"durable":true,"seq":id,"id":id.to_string()}))
 }
@@ -798,7 +841,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     Ok(())
 }
 pub(super) async fn current(app: &App, a: &Agent) -> Result<Agent> {
-    let now = identify(app, &a.token_hash).await?;
+    let now = identify(&app.db, &a.token_hash).await?;
     validate_identity(a, &now)?;
     Ok(now)
 }
@@ -819,6 +862,43 @@ mod tests {
             capability: None,
             frame: event_frame(&json!(i)),
         })
+    }
+
+    #[tokio::test]
+    async fn writer_deadline_expires_before_pool_checkout() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_millis(10))
+            .connect_lazy_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .host("127.0.0.1")
+                    .port(0),
+            );
+        let app = App::new(pool);
+        let feed = app.hub.feed("example/project");
+        let permit = feed.writers.acquire().await.unwrap();
+        assert_eq!(feed.writers.available_permits(), 0);
+        let sender = Agent {
+            project: "example/project".into(),
+            agent: "sample".into(),
+            token_hash: vec![],
+            channels: vec!["project".into()],
+            capabilities: vec![],
+        };
+        let err = store(
+            &app,
+            &sender,
+            "project",
+            "key",
+            Content::Original(json!({})),
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.db.size(), 0);
+        drop(permit);
+        assert_eq!(feed.writers.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -878,7 +958,7 @@ mod tests {
 
     #[test]
     fn stalled_reader_observes_lag_and_cannot_expand_ring() {
-        let hub = Hub::default();
+        let hub = Hub::new(8);
         let feed = hub.feed("example/project");
         let mut stalled = feed.transient.subscribe();
         for i in 0..1000 {

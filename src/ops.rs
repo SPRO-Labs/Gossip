@@ -60,6 +60,7 @@ pub(super) struct Limits {
     requests: Semaphore,
     commits: AtomicU64,
     commit_us: AtomicU64,
+    admission: Phase,
     acquire: Phase,
     begin: Phase,
     write: Phase,
@@ -79,6 +80,7 @@ impl Default for Limits {
             requests: Semaphore::new(96),
             commits: AtomicU64::default(),
             commit_us: AtomicU64::default(),
+            admission: Phase::default(),
             acquire: Phase::default(),
             begin: Phase::default(),
             write: Phase::default(),
@@ -128,10 +130,11 @@ impl Limits {
         &self,
         start: Instant,
         inserted: bool,
-        [acquire, begin, write, commit]: [Instant; 4],
+        [admission, acquire, begin, write, commit]: [Instant; 5],
     ) {
         // Count only completed transactions, including idempotent retries.
         let end = Instant::now();
+        self.admission.observe(acquire - admission);
         self.acquire.observe(begin - acquire);
         self.begin.observe(write - begin);
         self.write.observe(commit - write);
@@ -156,7 +159,7 @@ pub(super) async fn guard(
         .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS))?;
     app.limits.auth.lock().unwrap().take(2000.)?;
     ensure(!req.headers().contains_key("origin"), StatusCode::FORBIDDEN)?;
-    let agent = identify(&app, &digest(req.headers())?).await?;
+    let agent = identify(&app.db, &digest(req.headers())?).await?;
     let write = req.method() != axum::http::Method::GET;
     app.limits.charge(&agent, write)?;
     req.extensions_mut().insert(agent);
@@ -186,7 +189,7 @@ pub(super) async fn metrics(
     Ok(Json(
         json!({"active_in_project":active,"process":{"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
         "requests_in_flight":96-m.requests.available_permits(),"durable_acks":m.commits.load(Relaxed),"publish_us_total":m.commit_us.load(Relaxed),
-        "durable_phases":{"acquire":m.acquire.snapshot(),"begin":m.begin.snapshot(),
+        "durable_phases":{"admission":m.admission.snapshot(),"acquire":m.acquire.snapshot(),"begin":m.begin.snapshot(),
             "write":m.write.snapshot(),"commit":m.commit.snapshot()},
         "event_inserts":m.event_inserts.load(Relaxed),"transient_queued":app.hub.queued(),
         "ws_send_ns_total":m.send_ns.load(Relaxed),"ws_send_failures":m.send_failures.load(Relaxed),

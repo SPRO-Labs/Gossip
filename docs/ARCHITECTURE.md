@@ -34,6 +34,17 @@ Durable event: validate -> commit -> ACK -> fanout; clients reconnect with persi
 
 ### Durable event ordering
 
+Before checking out a connection for a durable transaction, each writer
+acquires a permit from its project's in-process feed. The feed allows
+half the pool size rounded down, capped at four writers per project.
+This allows successors to wait on the PostgreSQL row lock without letting
+one project's queued writes occupy the whole pool. HTTP and WebSocket
+limits bound waiting tasks. Waiting for a permit, checkout and any queued
+permission recheck share the three-second checkout budget. Timeout returns
+503 without starting the transaction. Queued writers revalidate the sender's
+identity and channel grants and any direct recipient after acquiring a
+connection. PostgreSQL remains responsible for ordering across processes.
+
 For a new original publish, one PostgreSQL command locks the project's row,
 inserts from that locked row and advances the project head from the inserted
 sequence. The insert depends on the lock result so another writer cannot
