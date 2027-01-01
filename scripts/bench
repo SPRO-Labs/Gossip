@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cargo build --release --locked --jobs 2 --bin gossipd
+export GOSSIP_BIN=target/release/gossipd
+exec uv run --isolated --with websockets==17.4 python tests/bench.py "$@"

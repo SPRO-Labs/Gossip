@@ -69,3 +69,7 @@ for optional embedding configuration.
 See [single-node operations](docs/OPERATIONS.md) for deployment, limits,
 incident response, metrics and recovery. The service uses a dedicated
 PostgreSQL database. Local integration tests create their own database.
+
+Run `scripts/bench` for an isolated release benchmark. See the
+[measured results and reproduction commands](docs/BENCHMARKS.md#reproducing-the-release-measurements)
+for load, replay, outage, and slow-reader scenarios.

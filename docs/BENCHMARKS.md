@@ -1,4 +1,4 @@
-# Benchmark targets (not measured)
+# Benchmark targets and measurements
 
 Release hardware/OS/PostgreSQL settings must accompany results. Targets for one node:
 - idle RSS <= 100 MiB, CPU near idle
@@ -15,3 +15,115 @@ Optimize using CPU and allocation profiling before adding external brokers/DBs. 
 
 ## Required stack revision
 Rust + Tokio + Axum + SQLx (PostgreSQL), serde, tracing; PostgreSQL with pgvector and GIN full-text indexes. One application binary plus one database; no separate broker or vector database. Implement a pluggable vector connector with pgvector as default, configurable local or OpenAI-compatible embedding endpoint, async bounded jobs, retries, model/dimension versioning and scoped hybrid search. Never block messaging on embedding inference; lexical fallback when unavailable. GitHub remains authoritative and agents access it directly.
+
+## Reproducing the release measurements
+
+Run these commands from the checkout root, one at a time, with Rust, Docker,
+uv, and the ps utility available. Each invocation builds the release binary,
+creates a separate disposable PostgreSQL instance, uses synthetic tokens and
+loopback ports, and cleans up its own fixture. It ignores the caller's database
+and embedding configuration. Allow enough file descriptors for the idle run.
+The largest dataset used about 461 MB for the database alone.
+
+```sh
+scripts/bench --clients 1 --bytes 100 --rows 1000000 --samples 30
+scripts/bench --clients 10 --bytes 16384 --rows 10000 --samples 30 --extras
+scripts/bench --clients 100 --bytes 1024 --rows 100000 --samples 250
+scripts/bench --clients 1000
+scripts/bench --clients 100 --samples 100 --rows 10000 --profile
+```
+
+Output is newline-delimited JSON. Redirect stdout to save a run. The harness
+stops on the first unexpected failure, records a failure row and exits nonzero.
+The 1,000-client mode measures idle sockets only. Other modes rotate HTTP
+publishers across agent identities and read all WebSocket subscribers in
+sequence before sending another ephemeral message. Latency includes the Python
+client, fresh HTTP requests and JSON parsing. Durable tests close those sockets,
+use up to 16 publishing threads, pace requests at min(250, 18 × agents) per
+second, then kill gossipd and compare every receipt with ordered HTTP replay.
+The database remains running. Percentiles use nearest rank. At 30 samples,
+p99 is the maximum. CPU and RSS are gossipd snapshots from ps, excluding the
+database and clients. These runs are short diagnostics on a shared machine.
+
+## Measured 2027-01-01
+
+Service revision `b858646`, Rust 1.90.0 release, Python 3.13.17 with
+websockets 17.4, Apple M1 with 16 GiB RAM, macOS 26.5.2. PostgreSQL 17.12
+arm64 and pgvector 1.0.0 ran under Docker Desktop, one CPU, 384 MiB memory
+limit, shared_buffers 32 MB, fsync and synchronous_commit on, default SQLx
+pool of 8. All message sizes refer to the compact JSON body in bytes.
+The storage path was a Docker-managed volume. LAN performance and sustained
+SSD throughput remain unverified.
+
+| Operation | Agents | Bytes | Samples | p50 ms | p95 ms | p99 ms | Ops/s | RSS KiB | CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ephemeral to last reader | 1 | 100 | 30 | 4.758 | 8.048 | 43.914 | 18.0 | 10,096 | 1.9 |
+| Durable HTTP ACK | 1 | 100 | 30 | 9.259 | 12.429 | 15.829 | 18.5 | 9,952 | 1.7 |
+| Ephemeral to last reader | 10 | 16,384 | 30 | 3.451 | 3.902 | 11.661 | 179.4 | 12,720 | 11.8 |
+| Durable HTTP ACK | 10 | 16,384 | 30 | 3.986 | 8.682 | 9.438 | 179.5 | 12,880 | 14.6 |
+| Ephemeral to last reader | 100 | 1,024 | 250 | 20.931 | 27.974 | 57.402 | 45.2 | 24,016 | 40.8 |
+| Durable HTTP ACK | 100 | 1,024 | 250 | 2.686 | 19.241 | 53.390 | 249.4 | 24,640 | 10.5 |
+
+The three runs above had zero request errors. Startup including migrations on
+an empty database took 374.991, 401.732 and 394.638 ms respectively. After
+SIGKILL, restart and complete replay took 54.796, 39.329 and 47.513 ms.
+All 310 durable IDs were recovered. The 100-agent run missed the 25 ms
+durable p99 target. Fanout exceeded 10 ms p99 even at 45.2 messages/s.
+This closed-loop test cannot certify the 1,000 messages/s LAN target.
+In the separate idle run, RSS rose from 9,104 KiB at startup to 141,472 KiB
+with 1,000 open subscriptions after six seconds, below the 256 MiB target.
+The CPU snapshot then was 0.0%. Longer soak testing remains necessary.
+
+| Scoped HTTP full-text search | Samples | p50 ms | p95 ms | p99 ms | DB bytes | RSS KiB | CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 memories | 30 | 2.725 | 4.531 | 4.965 | 13,170,355 | 11,728 | 6.5 |
+| 100,000 memories | 100 | 4.637 | 6.906 | 7.564 | 55,236,275 | 10,064 | 9.2 |
+| 1,000,000 memories | 30 | 9.246 | 24.560 | 43.625 | 461,158,067 | 9,072 | 3.2 |
+
+Each term matches one row in 1,000. Searches returned results with zero errors.
+The 100k p95 was below 50 ms. EXPLAIN ANALYZE of the scoped term predicate
+showed a sequential scan at 10k and a GIN bitmap scan at 100k and 1M.
+The separate 100k-run vector fixture used 10,000 synthetic 16-dimensional
+vectors and 30 queries excluding the query row. Server-side cosine top-10
+p50/p95/p99 was 1.548/1.615/1.718 ms exact and 0.218/0.303/0.589 ms with
+an HNSW index and sequential scans discouraged. Recall@10 was 300/300.
+This isolated fixture does not measure the service's filtered hybrid search
+or establish recall for production embeddings.
+
+### Failure and recovery exercises
+
+The extras run used 16 KiB direct WebSocket publishes between two agents.
+For 30 messages per mode, sender ACK p50/p95/p99 was 4.385/7.256/7.854 ms
+ephemeral and 10.521/15.147/16.032 ms durable. Time through reading the
+recipient frame after the ACK was 6.282/9.591/9.738 ms and
+14.310/20.754/24.941 ms respectively. All 60 arrived.
+
+A deliberately stalled reader filled the ring to 64 observed slots.
+One socket send failed and the queue drained to zero. All 400 ephemeral HTTP
+publishes succeeded with p50/p95/p99 of 1.863/2.779/7.027 ms. No delivery
+guarantee applies to those transient messages. The snapshot took 230.610 ms
+and restoration into a fresh database took 290.894 ms. Counts and maximum
+IDs matched for events and memories. With a local provider returning HTTP 503,
+30 durable publishes measured 8.791/12.395/14.189 ms and 30 lexical fallback
+queries measured 5.423/7.191/8.596 ms, with no service errors.
+
+### Single-node decision
+
+Keep PostgreSQL as the only persistent service. The profile command loads
+pg_stat_statements in the disposable database only. It counted 10,101
+identity lookups during 100 broadcasts to 100 readers, including one
+metrics read. Their PostgreSQL execution time totaled 100.293 ms.
+The profile delivered 10,000 frames at 43.5 broadcasts/s. This points to
+repeated authorization round trips as a candidate for batching. Test that
+change with immediate revocation, channel changes and project boundaries.
+The Python reader and connection setup also contribute to latency.
+
+A broker would still need scoped delivery, fencing, and recovery after a
+commit succeeds but notification fails. A second vector store would require
+separate reindex, expiration and restore coordination. Neither cost is
+justified by these samples. Before revisiting scaling, isolate the load driver
+on another host, profile CPU and allocations, and repeat sustained workloads.
+If fanout still dominates, an optional notifier could carry project-scoped
+high-water marks only. Subscribers would reauthorize and replay from the
+same durable log. Keep inference asynchronous and evaluate filtered recall
+by model and tenant before selecting any alternative vector backend.
