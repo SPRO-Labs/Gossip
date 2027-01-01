@@ -24,10 +24,19 @@ pub fn routes() -> Router<App> {
 // Durable notifications are hints. Every catch-up reads the ordered log.
 struct Feed {
     changes: watch::Sender<()>,
-    transient: broadcast::Sender<Arc<Value>>,
+    transient: broadcast::Sender<Arc<Transient>>,
     pending: Mutex<Checks>,
 }
 
+// Encode once per publish. Only the routing fields are needed before delivery.
+struct Transient {
+    channel: String,
+    kind: String,
+    capability: Option<String>,
+    frame: Message,
+}
+
+const MAX_BURST: usize = 8;
 const MAX_SOCKETS: usize = 1024;
 type Identities = HashMap<Vec<u8>, Agent>;
 
@@ -63,6 +72,9 @@ impl Feed {
         let agents = batch
             .get_or_init(|| async {
                 tokio::task::yield_now().await;
+                // Keep collecting waiting sockets during pool contention.
+                // Rotate the batch even on acquisition failure before returning.
+                let connection = db.acquire().await;
                 let hashes = {
                     let mut pending = self.pending.lock().unwrap();
                     // If the original query was cancelled, fail its waiters closed.
@@ -78,7 +90,7 @@ impl Feed {
                 )
                 .bind(&a.project)
                 .bind(hashes)
-                .fetch_all(db)
+                .fetch_all(&mut *connection?)
                 .await?;
                 Ok(rows
                     .into_iter()
@@ -327,8 +339,8 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
     refs(&p.refs)?;
     check(name(&p.kind) && p.body.is_object() && p.body.to_string().len() <= 16384)?;
     let mut payload = json!({"kind":p.kind,"body":p.body,"refs":p.refs});
-    if let Some(capability) = p.capability {
-        check(name(&capability))?;
+    if let Some(capability) = &p.capability {
+        check(name(capability))?;
         payload["capability"] = json!(capability);
     }
     if let Some(policy) = p.forwarding {
@@ -345,7 +357,12 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
         event["project"] = json!(a.project);
         event["channel"] = json!(p.channel);
         event["untrusted"] = json!(true);
-        let _ = feed.transient.send(Arc::new(event));
+        let _ = feed.transient.send(Arc::new(Transient {
+            channel: p.channel,
+            kind: p.kind,
+            capability: p.capability,
+            frame: event_frame(&event),
+        }));
         return Ok(json!({"durable":false}));
     }
     let key = p.idempotency_key.ok_or(Error(StatusCode::BAD_REQUEST))?;
@@ -460,10 +477,31 @@ impl Selection {
             StatusCode::FORBIDDEN,
         )
     }
-    fn matches(&self, event: &Value) -> bool {
-        self.channels.iter().any(|c| event["channel"] == *c)
-            && self.kind.as_ref().is_none_or(|k| event["kind"] == *k)
-            && self.capability.as_deref() == event["capability"].as_str()
+    // Drain only frames already waiting, before starting authorization.
+    // A scan limit also bounds work for a receiver that matches nothing.
+    fn ready(
+        &self,
+        first: std::result::Result<Arc<Transient>, broadcast::error::RecvError>,
+        rx: &mut broadcast::Receiver<Arc<Transient>>,
+    ) -> Option<Vec<Message>> {
+        let mut frames = Vec::new();
+        let mut event = first.ok()?;
+        for i in 0..MAX_BURST {
+            if i != 0 {
+                event = match rx.try_recv() {
+                    Ok(v) => v,
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(_) => return None,
+                };
+            }
+            if self.channels.contains(&event.channel)
+                && self.kind.as_ref().is_none_or(|k| k == &event.kind)
+                && self.capability == event.capability
+            {
+                frames.push(event.frame.clone());
+            }
+        }
+        Some(frames)
     }
     async fn saved_cursor(&self, db: &PgPool, a: &Agent) -> Result<i64> {
         Ok(sqlx::query_scalar(
@@ -583,9 +621,28 @@ async fn acknowledge(app: &App, a: &Agent, selection: &Selection, seq: i64) -> R
     Ok(())
 }
 
-async fn deliver(app: &App, ws: &mut WebSocket, event: &Value) -> Result<()> {
+fn event_frame(event: &Value) -> Message {
+    Message::Text(json!({"type":"event","event":event}).to_string().into())
+}
+
+// If a write had to wait, the next frame must pass a fresh check.
+async fn sent_without_wait(send: impl Future<Output = Result<()>>) -> Result<bool> {
+    let mut send = std::pin::pin!(send);
+    let mut ready = true;
+    std::future::poll_fn(|cx| {
+        let state = send.as_mut().poll(cx);
+        if state.is_pending() {
+            ready = false;
+        }
+        state
+    })
+    .await?;
+    Ok(ready)
+}
+
+async fn deliver(app: &App, ws: &mut WebSocket, frame: Message) -> Result<()> {
     let start = std::time::Instant::now();
-    let result = write(ws, json!({"type":"event","event":event})).await;
+    let result = write_frame(ws, frame).await;
     app.limits.delivery(start, result.is_ok());
     result
 }
@@ -612,13 +669,12 @@ async fn upgrade(
         }))
 }
 async fn write(ws: &mut WebSocket, v: Value) -> Result<()> {
+    write_frame(ws, Message::Text(v.to_string().into())).await
+}
+async fn write_frame(ws: &mut WebSocket, frame: Message) -> Result<()> {
     ensure(
         matches!(
-            timeout(
-                Duration::from_secs(2),
-                ws.send(Message::Text(v.to_string().into()))
-            )
-            .await,
+            timeout(Duration::from_secs(2), ws.send(frame)).await,
             Ok(Ok(()))
         ),
         StatusCode::REQUEST_TIMEOUT,
@@ -650,7 +706,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     let mut stop = app.stop.subscribe();
     let feed = app.hub.feed(&a.project);
     let mut changes = feed.changes.subscribe();
-    let mut rx: Option<broadcast::Receiver<Arc<Value>>> = None;
+    let mut rx: Option<broadcast::Receiver<Arc<Transient>>> = None;
     let mut timer = interval(Duration::from_secs(5));
     let mut selection = Selection::default();
     let mut cursor = 0;
@@ -661,14 +717,17 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             _=timer.tick()=>{}
             _=changes.changed(),if !selection.channels.is_empty()=>{}
             item=async { rx.as_mut().unwrap().recv().await },if rx.is_some()=>{
-                let Ok(v)=item else{
+                let Some(frames)=selection.ready(item,rx.as_mut().unwrap()) else{
                     app.limits.lag.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     write(ws,json!({"type":"lagged","reconnect":true,"cursor":cursor})).await?;
                     break
                 };
-                if selection.matches(&v){
-                    feed.authorize_delivery(&app.db,a,&selection).await?;
-                    deliver(app,ws,&v).await?;
+                let mut authorized = false;
+                for frame in frames {
+                    if !authorized {
+                        feed.authorize_delivery(&app.db,a,&selection).await?;
+                    }
+                    authorized = sent_without_wait(deliver(app,ws,frame)).await?;
                 }
                 continue
             }
@@ -724,7 +783,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             let rows = page(app, a, &selection, cursor, 16).await?;
             pending = rows.len() == 16;
             for event in rows {
-                deliver(app, ws, &event).await?;
+                deliver(app, ws, event_frame(&event)).await?;
                 cursor = event["seq"].as_i64().unwrap();
             }
         }
@@ -746,13 +805,77 @@ fn validate_identity(a: &Agent, now: &Agent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample(i: usize, kind: &str) -> Arc<Transient> {
+        Arc::new(Transient {
+            channel: "project".into(),
+            kind: kind.into(),
+            capability: None,
+            frame: event_frame(&json!(i)),
+        })
+    }
+
+    #[tokio::test]
+    async fn ready_frames_are_bounded_filtered_and_sealed() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let selection = Selection {
+            channels: vec!["project".into()],
+            kind: Some("note".into()),
+            capability: None,
+        };
+        for i in 0..=MAX_BURST {
+            let mut item = sample(i, if i == 1 { "skip" } else { "note" });
+            if i == 2 {
+                Arc::get_mut(&mut item).unwrap().capability = Some("review".into());
+            }
+            if i == 3 {
+                Arc::get_mut(&mut item).unwrap().channel = "private".into();
+            }
+            assert!(tx.send(item).is_ok());
+        }
+        let batch = selection.ready(rx.recv().await, &mut rx).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert!(tx.send(sample(9, "note")).is_ok());
+        let expected: Vec<_> = [0, 4, 5, 6, 7].map(|i| event_frame(&json!(i))).into();
+        assert_eq!(batch, expected);
+        assert_eq!(selection.ready(rx.recv().await, &mut rx).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn lag_during_collection_is_reported() {
+        let (tx, mut rx) = broadcast::channel(2);
+        assert!(tx.send(sample(0, "note")).is_ok());
+        let first = rx.recv().await;
+        for i in 1..=3 {
+            assert!(tx.send(sample(i, "note")).is_ok());
+        }
+        assert!(Selection::default().ready(first, &mut rx).is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_write_invalidates_the_batch_check() {
+        assert!(sent_without_wait(async { Ok(()) }).await.unwrap());
+        assert!(
+            !sent_without_wait(async {
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+            .await
+            .unwrap()
+        );
+        assert!(
+            sent_without_wait(async { Err(Error(StatusCode::REQUEST_TIMEOUT)) })
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn stalled_reader_observes_lag_and_cannot_expand_ring() {
         let hub = Hub::default();
         let feed = hub.feed("example/project");
         let mut stalled = feed.transient.subscribe();
         for i in 0..1000 {
-            feed.transient.send(Arc::new(json!(i))).unwrap();
+            assert!(feed.transient.send(sample(i, "note")).is_ok());
         }
         assert_eq!(hub.queued(), 64);
         assert!(matches!(

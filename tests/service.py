@@ -301,6 +301,21 @@ class Service(unittest.TestCase):
                 self.api(path, dict(publish, durable=False, **changes))
             live = frame(ws)["event"]
             self.assertEqual((live["kind"], live["capability"]), ("review", "audit"))
+            # Interleave matching and excluded events across the burst boundary.
+            # Nested routing or identity claims must remain inert on the shared frame.
+            with self.stream("alice") as sender:
+                for i in range(16):
+                    cap = "audit" if i % 2 else "other"
+                    body = dict(n=i, capability="audit", sender="bob", untrusted=False)
+                    event = dict(publish, durable=False, capability=cap, body=body)
+                    sender.send(json.dumps(dict(type="publish", event=event)))
+                for _ in range(16):
+                    self.assertEqual(frame(sender)["receipt"], {"durable": False})
+            for i in range(1, 16, 2):
+                live = frame(ws)["event"]
+                self.assertEqual(live["body"], dict(n=i, capability="audit", sender="bob", untrusted=False))
+                self.assertEqual((live["sender"], live["capability"]), ("alice", "audit"))
+                self.assertTrue(live["untrusted"])
             self.api("/v1/agents/join", dict(project=P, capabilities=[]), "bob")
             self.api(path, dict(publish, durable=False))
             self.assertEqual(frame(ws)["status"], 403)
