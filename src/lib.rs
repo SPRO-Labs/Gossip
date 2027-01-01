@@ -2,6 +2,7 @@ mod coord;
 mod events;
 mod mcp;
 mod memory;
+pub mod ops;
 pub mod vector;
 use axum::{
     Extension, Json, Router,
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 pub struct App {
     pub db: PgPool,
     pub vector: Option<Arc<vector::Connector>>,
+    limits: Arc<ops::Limits>,
     hub: Arc<events::Hub>,
     pub stop: watch::Sender<bool>,
 }
@@ -30,6 +32,7 @@ impl App {
         Self {
             db,
             vector: None,
+            limits: Arc::default(),
             hub: Arc::default(),
             stop: watch::channel(false).0,
         }
@@ -96,12 +99,6 @@ async fn identify(app: &App, hash: &[u8]) -> Result<Agent> {
     .await?
     .ok_or(Error(StatusCode::UNAUTHORIZED))
 }
-async fn auth(State(app): State<App>, mut req: Request, next: Next) -> Result<Response> {
-    ensure(!req.headers().contains_key("origin"), StatusCode::FORBIDDEN)?;
-    let agent = identify(&app, &digest(req.headers())?).await?;
-    req.extensions_mut().insert(agent);
-    Ok(next.run(req).await)
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Join {
@@ -135,11 +132,12 @@ async fn roster(app: &App, a: &Agent, q: Scope) -> Result<Value> {
 pub fn routes(app: &App) -> Router<App> {
     Router::new().route("/v1/agents/join",post(|State(s):State<App>,Extension(a):Extension<Agent>,Json(j):Json<Join>| async move{join(&s,&a,j).await.map(Json)}))
         .route("/v1/agents",get(|State(s):State<App>,Extension(a):Extension<Agent>,Query(q):Query<Scope>| async move{roster(&s,&a,q).await.map(Json)}))
+        .route("/metrics",get(ops::metrics))
         .merge(events::routes())
         .merge(memory::routes())
         .merge(coord::routes()).merge(mcp::routes())
         .layer(DefaultBodyLimit::max(80*1024))
-        .layer(middleware::from_fn_with_state(app.clone(),auth))
+        .layer(middleware::from_fn_with_state(app.clone(),ops::guard))
 }
 #[cfg(test)]
 mod tests {

@@ -295,6 +295,60 @@ class Service(unittest.TestCase):
         self.assertFalse(next(a for a in agents if a["agent"]=="bob")["online"])
         self.api("/v1/context?project="+P,who="eve",status=403)
 
+    def test_limits(self):
+        self.api("/metrics",status=403)
+        self.sql("UPDATE agents SET channels=ARRAY['metrics'] WHERE agent='carl'")
+        self.assertIn("pool_size",self.api("/metrics",who="carl")["process"])
+        self.sql("UPDATE agents SET channels=ARRAY['project'] WHERE agent='carl'")
+        path="/v1/events"
+        payload=dict(project=P,kind="message",body={"text":"a"*16385},channel="project",durable=False)
+        self.api(path,payload,status=400)
+        self.api(path,dict(payload,body={"text":"x"*84000}),status=413)
+        self.api(path,dict(payload,body={},sender="bob"),status=422)
+        self.api(path,dict(payload,body={},channel="private"),status=403)
+        with self.stream("limited") as ws:
+            for _ in range(90):
+                ws.send(json.dumps({"type":"heartbeat"}))
+                frame=json.loads(ws.recv(timeout=2))
+                if frame["type"]=="error":
+                    self.assertEqual(frame["status"],429)
+                    break
+            else:
+                self.fail("expected rate limit")
+
+    def test_restore(self):
+        db=["docker","exec","-i",self.container]
+        item=self.api("/v1/memories",dict(project=P,kind="note",text="backup fixture"))
+        evt=self.api("/v1/events",dict(project=P,channel="project",kind="message",body={"text":"backup"},idempotency_key="backup"))
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"],cursor=evt["seq"])))
+            self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"subscribed")
+            ws.send(json.dumps(dict(type="ack",seq=evt["seq"])))
+            self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"acked")
+        from pathlib import Path
+        for command,args in [("backup",[]),("restore",["restored"])]:
+            sp.run(db+["env","PGUSER=postgres","PGDATABASE=postgres","sh","-s","--","/tmp/fixture",*args],
+                   input=Path("scripts",command).read_bytes(),check=True)
+        self.stop()
+        original=type(self).db
+        type(self).db=original.rsplit("/",1)[0]+"/restored"
+        self.start()
+        self.assertEqual(self.api("/v1/memories/"+str(item["id"]))["text"],"backup fixture")
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"])))
+            self.assertEqual(json.loads(ws.recv(timeout=3))["cursor"],evt["seq"])
+        self.stop()
+        self.sql("UPDATE events SET created_at=now()-interval '3 days'",db="restored")
+        self.start(GOSSIP_RETENTION_DAYS="1")
+        for _ in range(30):
+            if self.sql("SELECT count(*) FROM events",db="restored")=="0":
+                break
+            time.sleep(.1)
+        self.api("/v1/events?project="+P+"&after="+str(evt["seq"]),status=410)
+        self.stop()
+        type(self).db=original
+        self.start()
+
     def test_identity(self):
         self.api("/healthz", who=None)
         self.api("/readyz", who=None)

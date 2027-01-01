@@ -1,0 +1,175 @@
+use super::*;
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+struct Bucket {
+    at: Instant,
+    remaining: f64,
+}
+impl Bucket {
+    fn new(burst: f64) -> Self {
+        Self {
+            at: Instant::now(),
+            remaining: burst,
+        }
+    }
+    fn take(&mut self, rate: f64) -> Result<()> {
+        let now = Instant::now();
+        self.remaining =
+            (self.remaining + now.duration_since(self.at).as_secs_f64() * rate).min(rate * 2.);
+        self.at = now;
+        ensure(self.remaining >= 1., StatusCode::TOO_MANY_REQUESTS)?;
+        self.remaining -= 1.;
+        Ok(())
+    }
+}
+struct Client {
+    read: Bucket,
+    write: Bucket,
+}
+pub(super) struct Limits {
+    auth: Mutex<Bucket>,
+    clients: Mutex<HashMap<Vec<u8>, Client>>,
+    requests: Semaphore,
+    commits: AtomicU64,
+    commit_us: AtomicU64,
+    pub lag: AtomicU64,
+    pub delivered: AtomicU64,
+    denied: AtomicU64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            auth: Mutex::new(Bucket::new(4000.)),
+            clients: Mutex::default(),
+            requests: Semaphore::new(96),
+            commits: AtomicU64::default(),
+            commit_us: AtomicU64::default(),
+            lag: AtomicU64::default(),
+            delivered: AtomicU64::default(),
+            denied: AtomicU64::default(),
+        }
+    }
+}
+impl Limits {
+    pub fn charge(&self, a: &Agent, write: bool) -> Result<()> {
+        let mut clients = self.clients.lock().unwrap();
+        if clients.len() >= 4096 && !clients.contains_key(&a.token_hash) {
+            clients.retain(|_, c| c.read.at.elapsed().min(c.write.at.elapsed()).as_secs() < 60);
+            ensure(clients.len() < 4096, StatusCode::TOO_MANY_REQUESTS)?;
+        }
+        let c = clients
+            .entry(a.token_hash.clone())
+            .or_insert_with(|| Client {
+                read: Bucket::new(120.),
+                write: Bucket::new(40.),
+            });
+        let r = if write {
+            c.write.take(20.)
+        } else {
+            c.read.take(60.)
+        };
+        if r.is_err() {
+            self.denied.fetch_add(1, Relaxed);
+        }
+        r
+    }
+    pub fn commit(&self, start: Instant) {
+        self.commits.fetch_add(1, Relaxed);
+        self.commit_us
+            .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+pub(super) async fn guard(
+    State(app): State<App>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response> {
+    let _slot = app
+        .limits
+        .requests
+        .try_acquire()
+        .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS))?;
+    app.limits.auth.lock().unwrap().take(2000.)?;
+    ensure(!req.headers().contains_key("origin"), StatusCode::FORBIDDEN)?;
+    let agent = identify(&app, &digest(req.headers())?).await?;
+    let write = req.method() != axum::http::Method::GET;
+    app.limits.charge(&agent, write)?;
+    req.extensions_mut().insert(agent);
+    let res = tokio::time::timeout(Duration::from_secs(12), next.run(req))
+        .await
+        .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT))?;
+    // Extractor errors may otherwise reflect client-provided values.
+    if res.status().is_client_error() {
+        return Err(Error(res.status()));
+    }
+    Ok(res)
+}
+pub(super) async fn metrics(
+    State(app): State<App>,
+    Extension(a): Extension<Agent>,
+) -> Result<Json<Value>> {
+    a.grant("metrics")?;
+    let active:i64=sqlx::query_scalar("SELECT count(*) FROM agents WHERE project=$1 AND NOT revoked AND seen>now()-interval '60 seconds'").bind(&a.project).fetch_one(&app.db).await?;
+    let m = &app.limits;
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        });
+    Ok(Json(
+        json!({"active_in_project":active,"process":{"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
+        "requests_in_flight":96-m.requests.available_permits(),"durable_acks":m.commits.load(Relaxed),"publish_us_total":m.commit_us.load(Relaxed),
+        "ws_delivered":m.delivered.load(Relaxed),"lagged":m.lag.load(Relaxed),"rate_denied":m.denied.load(Relaxed)}}),
+    ))
+}
+
+pub async fn maintain(app: App, retention: Option<i32>) {
+    let mut stop = app.stop.subscribe();
+    while !*stop.borrow() {
+        if prune(&app.db, retention).await.is_err() {
+            tracing::warn!("maintenance deferred");
+        }
+        tokio::select! {_=stop.changed()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{}}
+    }
+}
+async fn prune(db: &PgPool, retention: Option<i32>) -> sqlx::Result<()> {
+    for stmt in [
+        "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE expires_at<=now() ORDER BY expires_at LIMIT 512)",
+        "DELETE FROM leases WHERE ctid IN (SELECT ctid FROM leases WHERE expires_at<now()-interval '1 day' LIMIT 512)",
+        "DELETE FROM audit WHERE ctid IN (SELECT ctid FROM audit WHERE occurred<now()-interval '90 days' LIMIT 512)",
+    ] {
+        sqlx::query(stmt).execute(db).await?;
+    }
+    if let Some(days) = retention {
+        sqlx::query("WITH removed AS (
+          DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE created_at<now()-$1::int*interval '1 day' ORDER BY seq LIMIT 2048)
+          RETURNING project,seq)
+          UPDATE projects p SET pruned_through=greatest(p.pruned_through,r.last)
+          FROM (SELECT project,max(seq) AS last FROM removed GROUP BY project) r WHERE p.project=r.project")
+          .bind(days).execute(db).await?;
+        sqlx::query("DELETE FROM offsets WHERE ctid IN (SELECT ctid FROM offsets WHERE updated_at<now()-$1::int*interval '1 day' LIMIT 512)").bind(days).execute(db).await?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn burst_is_finite() {
+        let mut b = Bucket::new(40.);
+        for _ in 0..40 {
+            b.take(20.).unwrap();
+        }
+        assert_eq!(b.take(20.).unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    }
+}

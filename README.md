@@ -65,3 +65,7 @@ for the synthetic two-agent demonstration including cursor recovery after
 SIGKILL, inert issue references and local provider outage/reindex recovery.
 The provider is a deterministic test double. See [wire details](docs/PROTOCOL.md)
 for optional embedding configuration.
+
+See [single-node operations](docs/OPERATIONS.md) for deployment, limits,
+incident response, metrics and recovery. The service uses a dedicated
+PostgreSQL database. Local integration tests create their own database.

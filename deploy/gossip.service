@@ -1,0 +1,17 @@
+[Unit]
+Description=Gossip messaging service
+After=network-online.target postgresql.service
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/gossip.env
+ExecStart=/usr/local/bin/gossipd
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

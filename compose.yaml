@@ -1,0 +1,30 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_DB: gossip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a random database administrator password}
+      GOSSIP_DB_PASSWORD: ${GOSSIP_DB_PASSWORD:?set a different random hex password}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./deploy/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "gossip", "-h", "127.0.0.1"]
+      interval: 3s
+      retries: 20
+  gossip:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GOSSIP_ALLOW_REMOTE: "yes"
+      GOSSIP_BIND: 0.0.0.0:8080
+      DATABASE_URL: postgres://gossip:${GOSSIP_DB_PASSWORD:?required}@db/gossip
+    ports:
+      - "127.0.0.1:${GOSSIP_PORT:-8080}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  data:
