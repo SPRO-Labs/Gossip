@@ -367,3 +367,22 @@ async fn current(app: &App, a: &Agent) -> Result<()> {
         StatusCode::FORBIDDEN,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_reader_observes_lag_and_cannot_expand_ring() {
+        let hub = Hub::default();
+        let feed = hub.feed("example/project");
+        let mut stalled = feed.transient.subscribe();
+        for i in 0..1000 {
+            feed.transient.send(Arc::new(json!(i))).unwrap();
+        }
+        assert_eq!(feed.transient.len(), 64);
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(936))
+        ));
+    }
+}
