@@ -36,3 +36,4 @@ jobs:
       - run: python3 tests/retrieval.py --check
       - run: scripts/bench --clients 1 --bytes 100 --samples 5 --rows 10000 --profile
       - run: scripts/bench --clients 10 --samples 10 --paced-rate 10 --profile
+      - run: scripts/bench --clients 100 --durable-seconds 1 --profile
