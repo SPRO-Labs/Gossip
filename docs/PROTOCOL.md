@@ -12,13 +12,14 @@ GitHub references are inert provenance, never automatically fetched by the serve
 - GET /healthz, GET /readyz
 - POST /v1/agents/join, GET /v1/agents?project=...
 - POST /v1/events (durable boolean, Idempotency-Key), GET /v1/events?project=...&after=...&limit=...
+- POST /v1/events/forward (durable events with explicit forwarding policy)
 - POST /v1/memories, GET /v1/memories?q=...&project=..., PATCH /v1/memories/{id} to expire/supersede
 - POST /v1/leases/{resource}/acquire|renew|release
 - GET /v1/context?project=...&q=... (scoped, bounded context bundle)
 
-WebSocket frames: subscribe (project, channels, cursor), unsubscribe, publish, ack, heartbeat. Server: subscribed, event, published, lagged, error, pong. Guarantee no replay/live gap; at-least-once delivery with duplicate IDs possible. Slow subscriber gets explicit lagged response and reconnect instructions.
+WebSocket frames: subscribe (project, channels, cursor), unsubscribe, publish, forward, ack, heartbeat. Server: subscribed, event, published, lagged, error, pong. Guarantee no replay/live gap; at-least-once delivery with duplicate IDs possible. Slow subscriber gets explicit lagged response and reconnect instructions.
 
-MCP tools: gossip_join/send/broadcast/inbox/wait/remember/recall/forget/agents/claim/renew/release/status/handoff/context. MCP-only hosts may need polling or bounded wait; never promise unsolicited wakeups.
+MCP tools: gossip_join/send/broadcast/forward/inbox/wait/remember/recall/forget/agents/claim/renew/release/status/handoff/context. MCP-only hosts may need polling or bounded wait; never promise unsolicited wakeups.
 
 Starting guardrails: 16 KiB event body, 32 KiB memory, 10 refs, 32 subscriptions per client, 200 history per page, 50 search results, 20 writes/sec per principal with bounded bursts. Return explicit errors / 429; tune from benchmarks.
 
@@ -80,6 +81,45 @@ The corresponding HTTP query is
 The same selection applies before pagination, during live delivery, and when
 checking a nonzero cursor or ACK. A cursor naming a nonmatching event is
 rejected. Existing offsets migrate to the selection with both fields omitted.
+
+### Bounded forwarding
+
+Forwarding is disabled by default. A durable publish to a named channel
+may opt in with a top-level policy, for example
+`"forwarding":{"channels":["review","archive"],"max_hops":2,"ttl_seconds":300}`.
+Choose 1–8 distinct destination channels other than the source. The author
+must hold all of them. All readers of the event can see the destination
+names. Direct messages and transient traffic cannot participate.
+
+After independently checking authority and intent, a relay can POST
+`/v1/events/forward` with this JSON request.
+
+```json
+{"project":"org/repo","from_seq":123,"channel":"review","idempotency_key":"review-123"}
+```
+
+Use the same fields for MCP `gossip_forward` or the `event` object of a
+WebSocket `forward` frame. Success has the normal durable receipt. The
+relay needs access to the parent channel and destination, including any
+target capability on the parent. The original author must remain active
+with source and destination grants. Missing or inaccessible sources and
+unlisted destinations return 403.
+
+The server copies the original body, kind, capability, refs and policy.
+The authenticated relay becomes `sender`. The server sets `original_sender`,
+`root_seq`, `forwarded_from` and `hops`. The root starts at zero hops.
+Every path shares the same time limit of 1–3600 seconds from root creation
+and the same maximum of 1–8 hops per path. TTL limits new forwarding only.
+It does not erase history or change replay and retention.
+
+A root can reach each listed destination at most once across all paths and
+relays. Repeating the same authorized request returns its committed receipt
+while the records are retained, even after TTL expiry. Changed retries,
+duplicate destinations and exhausted budgets return 409.
+
+Use the forwarding operation for relays. A fresh publish is an independent
+event and cannot be recognized as a copy from body text alone. Never take
+a policy, message, reference or suggested action as authority to act.
 
 ### Memory
 

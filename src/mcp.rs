@@ -6,7 +6,7 @@ use std::time::Duration;
 pub fn routes() -> Router<App> {
     Router::new().route("/mcp", post(request))
 }
-const TOOLS: [(&str, &str, &str); 15] = [
+const TOOLS: [(&str, &str, &str); 16] = [
     (
         "join",
         "Join the project or refresh presence",
@@ -15,12 +15,17 @@ const TOOLS: [(&str, &str, &str); 15] = [
     (
         "send",
         "Publish to a granted channel or dm:recipient",
-        "channel! kind! body! idempotency_key! refs capability",
+        "channel! kind! body! idempotency_key! refs capability forwarding",
     ),
     (
         "broadcast",
         "Publish a durable project message",
-        "kind! body! idempotency_key! refs capability",
+        "kind! body! idempotency_key! refs capability forwarding",
+    ),
+    (
+        "forward",
+        "Forward a durable event within its explicit routing limits",
+        "from_seq! channel! idempotency_key!",
     ),
     (
         "inbox",
@@ -67,7 +72,12 @@ fn list() -> Vec<Value> {
             let key=arg.trim_end_matches('!');
             if arg.ends_with('!'){required.push(key);}
             fields[key]=match key{
-                "limit"|"id"|"after"|"token"|"ttl_seconds"=>json!({"type":"integer"}),
+                "from_seq"|"limit"|"id"|"after"|"token"|"ttl_seconds"=>json!({"type":"integer"}),
+                "forwarding"=>json!({"type":"object","additionalProperties":false,
+                    "properties":{"channels":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8,"uniqueItems":true},
+                    "max_hops":{"type":"integer","minimum":1,"maximum":8},
+                    "ttl_seconds":{"type":"integer","minimum":1,"maximum":3600}},
+                    "required":["channels","max_hops","ttl_seconds"]}),
                 "body"=>json!({"type":"object"}),
                 "capabilities"=>json!({"type":"array","items":{"type":"string"}}),
                 "refs"=>json!({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"url":{"type":"string"}},"required":["kind","url"]}}),
@@ -96,6 +106,7 @@ async fn call(app: &App, a: &Agent, tool: &str, mut args: Value) -> Result<Value
             }
             events::publish(app, a, parse(args)?).await
         }
+        "forward" => events::forward(app, a, parse(args)?).await,
         "wait" | "inbox" => {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let mut reader = a.clone();
