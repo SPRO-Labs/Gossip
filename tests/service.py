@@ -13,6 +13,8 @@ P = "synthetic/gossip"
 
 
 class Service(unittest.TestCase):
+    postgres_options = ()
+
     @classmethod
     def sql(cls, sql, db="postgres"):
         return sp.check_output(["docker", "exec", "-i", cls.container, "psql",
@@ -25,9 +27,9 @@ class Service(unittest.TestCase):
         cls.container = sp.check_output([
             "docker", "run", "--rm", "-d", "--memory=384m", "--cpus=1",
             "-e", "POSTGRES_PASSWORD", "-p", "127.0.0.1::5432",
-            "pgvector/pgvector:pg17", "-c", "shared_buffers=32MB"],
+            "pgvector/pgvector:pg17", "-c", "shared_buffers=32MB", *cls.postgres_options],
             env=dict(os.environ, POSTGRES_PASSWORD=password), text=True).strip()
-        cls.addClassCleanup(sp.check_call, ["docker", "stop", "-t", "3", cls.container])
+        cls.addClassCleanup(sp.check_call, ["docker", "stop", "-t", "3", cls.container], stdout=sp.DEVNULL)
         port = sp.check_output(["docker", "port", cls.container, "5432/tcp"],
                                text=True).strip().split(":")[-1]
         cls.db = f"postgres://postgres:{password}@127.0.0.1:{port}/postgres"
