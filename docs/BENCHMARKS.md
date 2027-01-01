@@ -293,3 +293,40 @@ The preceding closed-loop fanout phases each delivered 100,000 frames with
 zero observed lag or socket failures. Last-reader p99 was 57.408, 20.378
 and 25.793 ms at 97.0, 157.7 and 133.9 broadcasts/s respectively. The LAN
 target remains unverified.
+
+### Durable append profile, 2027-01-01
+
+Run `scripts/bench --clients 100 --samples 1000 --rows 10000 --profile`.
+To compare with a saved release binary of `ef05ab6` using the same driver,
+run the following from the candidate checkout.
+
+```sh
+GOSSIP_BIN=/path/to/baseline/gossipd uv run --isolated --with websockets==17.4 \
+  python tests/bench.py --clients 100 --samples 1000 --rows 10000 --profile
+```
+
+The driver resets pg_stat_statements inside its disposable database after
+fanout. It reports aggregate command counts and PostgreSQL execution time.
+The write column sums the project lock, insert and head update on the
+baseline and the single combined statement on `204f044`. It excludes
+authentication, BEGIN and COMMIT. Each run recorded 1,000 explicit commits.
+The command timings cannot isolate pool waits, network latency or WAL flush
+time. They include contention and can overlap across client sessions.
+
+Each release run scheduled 1,000 original 1 KiB writes at 250/s on the same
+loopback setup with fsync and synchronous commit on. Results follow run order.
+HTTP and scheduled latency columns show p50 / p95 / p99 in ms.
+
+| Build | Write calls | Write ms total | HTTP ACK | Scheduled ACK | ACKs/s | RSS KiB | CPU % |
+| --- | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| Baseline | 3,000 | 600.491 | 3.155 / 13.550 / 59.031 | 4.582 / 14.781 / 60.811 | 250.0 | 24,656 | 18.1 |
+| Candidate | 1,000 | 114.426 | 2.783 / 6.517 / 9.955 | 4.102 / 7.123 / 10.500 | 249.9 | 24,416 | 19.4 |
+| Candidate | 1,000 | 1,643.120 | 2.821 / 52.841 / 124.342 | 4.177 / 70.404 / 132.060 | 249.4 | 12,256 | 15.9 |
+| Baseline | 3,000 | 1,484.329 | 3.130 / 36.031 / 75.798 | 4.497 / 43.129 / 80.149 | 249.9 | 24,992 | 20.9 |
+
+Both pairs eliminated two database commands per new event and showed lower
+median ACK latency. The baseline lock alone took 514.833 and 1,384.995 ms
+in aggregate. The second candidate exceeded both baseline p99 values.
+Only one run came in under 25 ms p99. The reduction in calls is repeatable,
+but the measurements cannot establish a sustained tail improvement.
+All 4,000 receipts matched after forced restart with zero request errors.
