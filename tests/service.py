@@ -152,6 +152,68 @@ class Service(unittest.TestCase):
         self.api(query+"&after="+str(dm["seq"]),status=403)
         self.assertEqual(self.api(query+"&channel=dm:bob",who="bob")[0]["seq"],dm["seq"])
 
+    def test_fanout(self):
+        from contextlib import ExitStack
+
+        project = "synthetic/fanout"
+        self.sql(f"INSERT INTO projects(project) VALUES('{project}')")
+        for name in ("sender", "reader", "rotated", "revoked", "changed"):
+            token = self.tokens[name] = secrets.token_hex(32)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            self.sql(f"""INSERT INTO agents(project,agent,token_hash,channels)
+                VALUES('{project}','{name}',decode('{digest}','hex'),'{{project,metrics}}')""")
+
+        def frame(ws):
+            return json.loads(ws.recv(timeout=4))
+
+        def send(n):
+            self.api("/v1/events", dict(project=project, channel="project", kind="note",
+                                        body={"n": n}, durable=False), "sender")
+
+        with ExitStack() as stack:
+            # Two connections may share the same token. Neither may inherit
+            # another recipient's authorization when a batch is incomplete.
+            readers = []
+            for name in ("reader", "reader", "rotated", "revoked", "changed", "sender"):
+                ws = stack.enter_context(self.stream(name))
+                ws.send(json.dumps(dict(type="subscribe", project=project,
+                                        channels=["project"], cursor=0)))
+                self.assertEqual(frame(ws)["type"], "subscribed")
+                readers.append(ws)
+            idle = readers.pop()
+            idle.send(json.dumps({"type": "unsubscribe"}))
+            self.assertEqual(frame(idle)["type"], "unsubscribed")
+            stack.enter_context(self.stream("sender"))
+            other = stack.enter_context(self.stream("eve"))
+            other.send(json.dumps(dict(type="subscribe", project="other/gossip",
+                                       channels=["project"], cursor=0)))
+            self.assertEqual(frame(other)["type"], "subscribed")
+            send(1)
+            for ws in readers:
+                self.assertEqual(frame(ws)["event"]["body"], {"n": 1})
+            self.sql(f"""BEGIN;
+                UPDATE agents SET revoked=true WHERE project='{project}' AND agent='revoked';
+                UPDATE agents SET token_hash=decode('{secrets.token_hex(32)}','hex')
+                    WHERE project='{project}' AND agent='rotated';
+                UPDATE agents SET channels=ARRAY['metrics']
+                    WHERE project='{project}' AND agent='changed';
+                COMMIT;""")
+            send(2)
+            for ws in readers[:2]:
+                self.assertEqual(frame(ws)["event"]["body"], {"n": 2})
+            for ws, status in zip(readers[2:], (401, 401, 403), strict=True):
+                self.assertEqual(frame(ws), {"type": "error", "status": status})
+            self.api("/v1/events", dict(project="other/gossip", channel="project",
+                                        kind="note", body={"n": 3}, durable=False), "eve")
+            self.assertEqual(frame(other)["event"]["body"], {"n": 3})
+            send(4)
+            for ws in readers[:2]:
+                self.assertEqual(frame(ws)["event"]["body"], {"n": 4})
+            idle.send(json.dumps({"type": "heartbeat"}))
+            self.assertEqual(frame(idle)["type"], "pong")
+            stats = self.api("/metrics", who="sender")["process"]
+            self.assertEqual(stats["transient_queued"], 0)
+
     def test_memory(self):
         path="/v1/memories"
         link="https://github.com/SPRO-Labs/Gossip/issues/6"

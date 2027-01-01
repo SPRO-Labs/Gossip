@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, broadcast},
+    sync::{OnceCell, Semaphore, broadcast},
     time::{interval, timeout},
 };
 
@@ -24,7 +24,71 @@ pub fn routes() -> Router<App> {
 struct Feed {
     changes: watch::Sender<()>,
     transient: broadcast::Sender<Arc<Value>>,
+    pending: Mutex<Checks>,
 }
+
+const MAX_SOCKETS: usize = 1024;
+type Identities = HashMap<Vec<u8>, Agent>;
+
+#[derive(Default)]
+struct Checks {
+    hashes: Vec<Vec<u8>>,
+    result: Arc<OnceCell<Result<Identities>>>,
+}
+
+impl Feed {
+    // Collect only sockets already waiting to deliver. Seal the batch before
+    // querying so a later event can never join an in-flight or cached decision.
+    async fn authorize_delivery(&self, db: &PgPool, a: &Agent) -> Result<()> {
+        let batch = {
+            let mut pending = self.pending.lock().unwrap();
+            // Drop abandoned registrations if all waiters were cancelled
+            // before the batch could be sealed.
+            if Arc::strong_count(&pending.result) == 1 {
+                pending.hashes.clear();
+            }
+            ensure(
+                pending.hashes.len() < MAX_SOCKETS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            )?;
+            pending.hashes.push(a.token_hash.clone());
+            pending.result.clone()
+        };
+        let agents = batch
+            .get_or_init(|| async {
+                tokio::task::yield_now().await;
+                let hashes = {
+                    let mut pending = self.pending.lock().unwrap();
+                    // If the original query was cancelled, fail its waiters closed.
+                    ensure(
+                        Arc::ptr_eq(&batch, &pending.result),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )?;
+                    std::mem::take(&mut *pending).hashes
+                };
+                let rows = sqlx::query_as::<_, Agent>(
+                    "SELECT project,agent,channels,token_hash FROM agents
+                     WHERE project=$1 AND token_hash=ANY($2) AND NOT revoked",
+                )
+                .bind(&a.project)
+                .bind(hashes)
+                .fetch_all(db)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| (row.token_hash.clone(), row))
+                    .collect())
+            })
+            .await
+            .as_ref()
+            .map_err(|e| Error(e.0))?;
+        let now = agents
+            .get(&a.token_hash)
+            .ok_or(Error(StatusCode::UNAUTHORIZED))?;
+        validate_identity(a, now)
+    }
+}
+
 pub(super) struct Hub {
     feeds: Mutex<HashMap<String, Weak<Feed>>>,
     slots: Arc<Semaphore>,
@@ -33,7 +97,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             feeds: Mutex::default(),
-            slots: Arc::new(Semaphore::new(1024)),
+            slots: Arc::new(Semaphore::new(MAX_SOCKETS)),
         }
     }
 }
@@ -56,6 +120,7 @@ impl Hub {
         let feed = Arc::new(Feed {
             changes: watch::channel(()).0,
             transient: broadcast::channel(64).0,
+            pending: Mutex::default(),
         });
         feeds.insert(project.into(), Arc::downgrade(&feed));
         feed
@@ -352,7 +417,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     let mut stop = app.stop.subscribe();
     let feed = app.hub.feed(&a.project);
     let mut changes = feed.changes.subscribe();
-    let mut rx = feed.transient.subscribe();
+    let mut rx: Option<broadcast::Receiver<Arc<Value>>> = None;
     let mut timer = interval(Duration::from_secs(5));
     let mut channels = Vec::<String>::new();
     let mut cursor = 0;
@@ -362,14 +427,14 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             _=stop.changed()=>break,
             _=timer.tick()=>{}
             _=changes.changed(),if !channels.is_empty()=>{}
-            item=rx.recv(),if !channels.is_empty()=>{
+            item=async { rx.as_mut().unwrap().recv().await },if rx.is_some()=>{
                 let Ok(v)=item else{
                     app.limits.lag.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     write(ws,json!({"type":"lagged","reconnect":true,"cursor":cursor})).await?;
                     break
                 };
                 if channels.iter().any(|c|v["channel"]==*c){
-                    current(app,a).await?;
+                    feed.authorize_delivery(&app.db,a).await?;
                     deliver(app,ws,&v).await?;
                 }
                 continue
@@ -394,11 +459,11 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                         };
                         validate_cursor(app,a,&next,cursor).await?;
                         channels=next;
-                        rx=feed.transient.subscribe();
+                        rx=Some(feed.transient.subscribe());
 
                         write(ws,json!({"type":"subscribed","cursor":cursor})).await?;
                     }
-                    Frame::Unsubscribe=>{channels.clear();write(ws,json!({"type":"unsubscribed"})).await?;}
+                    Frame::Unsubscribe=>{rx=None;channels.clear();write(ws,json!({"type":"unsubscribed"})).await?;}
                     Frame::Heartbeat=>{
                         sqlx::query("UPDATE agents SET seen=now() WHERE project=$1 AND agent=$2").bind(&a.project).bind(&a.agent).execute(&app.db).await?;
                         write(ws,json!({"type":"pong"})).await?;
@@ -431,6 +496,9 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
 }
 pub(super) async fn current(app: &App, a: &Agent) -> Result<()> {
     let now = identify(app, &a.token_hash).await?;
+    validate_identity(a, &now)
+}
+fn validate_identity(a: &Agent, now: &Agent) -> Result<()> {
     ensure(
         now.project == a.project && now.agent == a.agent && now.channels == a.channels,
         StatusCode::FORBIDDEN,

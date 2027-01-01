@@ -31,6 +31,20 @@ Indexes on scoped event sequence, idempotency and memory fields.
 ## Correctness first
 Durable event: validate -> commit -> ACK -> fanout; clients reconnect with persisted cursor, replay at least once and deduplicate by event ID. Close slow clients rather than silently drop events. Bounded queues, bounded message size, bounded worker count. Serialize ordered project fanout after concurrent writes. Ephemeral events need no disk writes and carry no delivery guarantee. Prevent replay-to-live handoff gaps. Memory is not authoritative; mark unverified by default, include source URLs, allow expiry/supersession and surface contradictions.
 
+### Ephemeral delivery authorization
+
+Only subscribed sockets consume the project's 64-slot broadcast ring. After
+matching the channel, readers waiting for delivery in the same project can
+share a PostgreSQL query. The first reader yields once to collect peers.
+The batch closes before the query starts and accepts at most 1,024 entries,
+the process socket limit. Later deliveries require a new query.
+
+Each reader must find its own non-revoked token hash in the result and match
+the original project, agent and channel grants. Missing rows, changed grants
+and lookup failures stop delivery. A revocation committed before the query
+takes its snapshot blocks that delivery. An already authorized frame may
+still be in flight. No authorization results are cached across batches.
+
 ## Memory
 Project-scoped PostgreSQL full-text search (GIN/tsvector) + recency + exact ref filtering; asynchronous embeddings via the vector connector. Capture discoveries, failed attempts, handoffs and recent relevant communications, with provenance and TTL. Semantic retrieval is included via pgvector and an asynchronous embedding connector.
 
