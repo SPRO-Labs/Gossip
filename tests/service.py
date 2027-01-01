@@ -316,6 +316,30 @@ class Service(unittest.TestCase):
             else:
                 self.fail("expected rate limit")
 
+    def test_metrics(self):
+        self.sql("UPDATE agents SET channels=ARRAY['project','metrics'] WHERE agent='alice'")
+        def metrics():
+            return self.api("/metrics")["process"]
+        try:
+            before=metrics()
+            event=dict(project=P,channel="project",kind="message",body={},idempotency_key="stats")
+            receipt=self.api("/v1/events",event)
+            self.assertEqual(self.api("/v1/events",event),receipt)
+            with self.stream("bob") as ws:
+                ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"],cursor=receipt["seq"])))
+                self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"subscribed")
+                self.api("/v1/events",dict(event,idempotency_key="stats-2"))
+                self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"event")
+                after=metrics()
+                self.assertEqual(after["durable_acks"]-before["durable_acks"],3)
+                self.assertEqual(after["event_inserts"]-before["event_inserts"],2)
+                self.assertEqual(after["ws_delivered"]-before["ws_delivered"],1)
+                self.assertGreater(after["ws_send_ns_total"],before["ws_send_ns_total"])
+                self.assertEqual(after["transient_queued"],0)
+                self.assertEqual(after["ws_send_failures"],0)
+        finally:
+            self.sql("UPDATE agents SET channels=ARRAY['project','direct'] WHERE agent='alice'")
+
     def test_restore(self):
         db=["docker","exec","-i",self.container]
         item=self.api("/v1/memories",dict(project=P,kind="note",text="backup fixture"))
@@ -337,14 +361,42 @@ class Service(unittest.TestCase):
         with self.stream("bob") as ws:
             ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"])))
             self.assertEqual(json.loads(ws.recv(timeout=3))["cursor"],evt["seq"])
+        self.sql("""
+            INSERT INTO offsets(project,agent,channels,cursor)
+            SELECT 'synthetic/gossip','bob',ARRAY['archived-'||i],1
+            FROM generate_series(1,127) i
+        """, db="restored")
+        for channels,expected in [(["project"],"acked"),(["project","dm:bob"],"error")]:
+            with self.stream("bob") as ws:
+                ws.send(json.dumps(dict(type="subscribe",project=P,channels=channels,cursor=evt["seq"])))
+                self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"subscribed")
+                ws.send(json.dumps(dict(type="ack",seq=evt["seq"])))
+                reply=json.loads(ws.recv(timeout=3))
+                self.assertEqual(reply["type"],expected)
+                if expected=="error":
+                    self.assertEqual(reply["status"],409)
         self.stop()
-        self.sql("UPDATE events SET created_at=now()-interval '3 days'",db="restored")
+        self.sql("""
+            UPDATE offsets SET updated_at=now()-interval '3 days';
+            UPDATE events SET created_at=now()-interval '3 days';
+            INSERT INTO events(project,sender,channel,idem,payload,created_at)
+            SELECT 'synthetic/gossip','alice','project','old-'||i,'{}',now()-interval '3 days'
+            FROM generate_series(1,2050) i;
+        """, db="restored")
         self.start(GOSSIP_RETENTION_DAYS="1")
         for _ in range(30):
-            if self.sql("SELECT count(*) FROM events",db="restored")=="0":
+            if not self.api("/v1/events?project="+P+"&limit=1"):
                 break
             time.sleep(.1)
+        self.assertEqual(self.sql("SELECT count(*) FROM events",db="restored"),"0")
         self.api("/v1/events?project="+P+"&after="+str(evt["seq"]),status=410)
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"])))
+            self.assertEqual(json.loads(ws.recv(timeout=3)), {"type":"error","status":410})
+        # A deliberate reset can read the retained history.
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(dict(type="subscribe",project=P,channels=["project"],cursor=0)))
+            self.assertEqual(json.loads(ws.recv(timeout=3))["type"],"subscribed")
         self.stop()
         type(self).db=original
         self.start()

@@ -41,7 +41,10 @@ pub(super) struct Limits {
     commits: AtomicU64,
     commit_us: AtomicU64,
     pub lag: AtomicU64,
-    pub delivered: AtomicU64,
+    delivered: AtomicU64,
+    send_ns: AtomicU64,
+    send_failures: AtomicU64,
+    event_inserts: AtomicU64,
     denied: AtomicU64,
 }
 impl Default for Limits {
@@ -54,6 +57,9 @@ impl Default for Limits {
             commit_us: AtomicU64::default(),
             lag: AtomicU64::default(),
             delivered: AtomicU64::default(),
+            send_ns: AtomicU64::default(),
+            send_failures: AtomicU64::default(),
+            event_inserts: AtomicU64::default(),
             denied: AtomicU64::default(),
         }
     }
@@ -81,7 +87,19 @@ impl Limits {
         }
         r
     }
-    pub fn commit(&self, start: Instant) {
+    pub fn delivery(&self, start: Instant, success: bool) {
+        if success {
+            self.send_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            self.delivered.fetch_add(1, Relaxed);
+        } else {
+            self.send_failures.fetch_add(1, Relaxed);
+        }
+    }
+    pub fn commit(&self, start: Instant, inserted: bool) {
+        if inserted {
+            self.event_inserts.fetch_add(1, Relaxed);
+        }
         self.commits.fetch_add(1, Relaxed);
         self.commit_us
             .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
@@ -129,6 +147,8 @@ pub(super) async fn metrics(
     Ok(Json(
         json!({"active_in_project":active,"process":{"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
         "requests_in_flight":96-m.requests.available_permits(),"durable_acks":m.commits.load(Relaxed),"publish_us_total":m.commit_us.load(Relaxed),
+        "event_inserts":m.event_inserts.load(Relaxed),"transient_queued":app.hub.queued(),
+        "ws_send_ns_total":m.send_ns.load(Relaxed),"ws_send_failures":m.send_failures.load(Relaxed),
         "ws_delivered":m.delivered.load(Relaxed),"lagged":m.lag.load(Relaxed),"rate_denied":m.denied.load(Relaxed)}}),
     ))
 }
@@ -136,34 +156,58 @@ pub(super) async fn metrics(
 pub async fn maintain(app: App, retention: Option<i32>) {
     let mut stop = app.stop.subscribe();
     while !*stop.borrow() {
-        if prune(&app.db, retention).await.is_err() {
-            tracing::warn!("maintenance deferred");
-        }
-        tokio::select! {_=stop.changed()=>break,_=tokio::time::sleep(Duration::from_secs(30))=>{}}
+        // Drain large backlogs in short transactions with a pause between batches.
+        let delay = match prune(&app.db, retention).await {
+            Ok(true) => Duration::from_millis(250),
+            Ok(false) => Duration::from_secs(30),
+            Err(_) => {
+                tracing::warn!("maintenance deferred");
+                Duration::from_secs(30)
+            }
+        };
+        tokio::select! {_=stop.changed()=>break,_=tokio::time::sleep(delay)=>{}}
     }
 }
-async fn prune(db: &PgPool, retention: Option<i32>) -> sqlx::Result<()> {
+async fn prune(db: &PgPool, retention: Option<i32>) -> sqlx::Result<bool> {
+    let mut backlog = false;
     for stmt in [
         "DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE expires_at<=now() ORDER BY expires_at LIMIT 512)",
         "DELETE FROM leases WHERE ctid IN (SELECT ctid FROM leases WHERE expires_at<now()-interval '1 day' LIMIT 512)",
         "DELETE FROM audit WHERE ctid IN (SELECT ctid FROM audit WHERE occurred<now()-interval '90 days' LIMIT 512)",
     ] {
-        sqlx::query(stmt).execute(db).await?;
+        backlog |= sqlx::query(stmt).execute(db).await?.rows_affected() == 512;
     }
     if let Some(days) = retention {
-        sqlx::query("WITH removed AS (
-          DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE created_at<now()-$1::int*interval '1 day' ORDER BY seq LIMIT 2048)
-          RETURNING project,seq)
-          UPDATE projects p SET pruned_through=greatest(p.pruned_through,r.last)
-          FROM (SELECT project,max(seq) AS last FROM removed GROUP BY project) r WHERE p.project=r.project")
-          .bind(days).execute(db).await?;
-        sqlx::query("DELETE FROM offsets WHERE ctid IN (SELECT ctid FROM offsets WHERE updated_at<now()-$1::int*interval '1 day' LIMIT 512)").bind(days).execute(db).await?;
+        let count: i64 = sqlx::query_scalar(
+            "WITH removed AS (
+                DELETE FROM events WHERE seq IN (
+                    SELECT seq FROM events WHERE created_at < now()-$1::int*interval '1 day'
+                    ORDER BY seq LIMIT 2048
+                ) RETURNING project,seq
+            ), advanced AS (
+                UPDATE projects p SET pruned_through=greatest(p.pruned_through,r.last)
+                FROM (SELECT project,max(seq) AS last FROM removed GROUP BY project) r
+                WHERE p.project=r.project
+            ) SELECT count(*) FROM removed",
+        )
+        .bind(days)
+        .fetch_one(db)
+        .await?;
+        backlog |= count == 2048;
     }
-    Ok(())
+    Ok(backlog)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_send_does_not_count_as_delivery() {
+        let m = Limits::default();
+        m.delivery(Instant::now(), false);
+        assert_eq!(m.send_failures.load(Relaxed), 1);
+        assert_eq!(m.delivered.load(Relaxed), 0);
+        assert_eq!(m.send_ns.load(Relaxed), 0);
+    }
     #[test]
     fn burst_is_finite() {
         let mut b = Bucket::new(40.);
