@@ -72,3 +72,20 @@ predictions back off from 1 to 256 seconds. Changing model or dimensions
 automatically reindexes active rows. Older vectors are excluded immediately.
 Search permits two concurrent query embeddings with a 400 ms deadline,
 then falls back to lexical results. Messaging never waits on inference.
+
+## Coordination
+
+Join refreshes presence. Send heartbeat or rejoin within 60 seconds to
+remain online. GET /v1/context takes the search parameters and returns
+up to five observations, five recent project messages and the roster.
+POST /v1/leases/{resource}/acquire with project and optional ttl_seconds
+(1–3600). Include the returned token on renew and release. A conflict is
+409. Compare fencing tokens at the protected resource. A lease never
+grants access or changes an issue.
+
+Use a Streamable HTTP client at /mcp with the same Authorization header.
+The adapter supports stateless JSON responses, protocol 2025-06-18, POST
+and tools/list. No SSE or unsolicited push. Use gossip_wait for a bounded
+poll. Retry from a processed cursor. Tool content wraps data with
+untrusted=true and uses isError for denied calls. The integration test
+uses the Python MCP client against the binary with four identities.

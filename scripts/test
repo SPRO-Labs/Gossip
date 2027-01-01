@@ -4,4 +4,4 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked
-exec uv run --isolated --with websockets==17.4 python tests/service.py "$@"
+exec uv run --isolated --with mcp==2.4.1 --with websockets==17.4 python tests/service.py "$@"

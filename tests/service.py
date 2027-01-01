@@ -227,6 +227,74 @@ class Service(unittest.TestCase):
         self.stop()
         self.start()
 
+    def test_lease(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path="/v1/leases/task/"
+        def claim(who):
+            try:
+                return self.api(path+"acquire",dict(project=P,ttl_seconds=1),who)
+            except AssertionError as e:
+                if "409 != 200" not in str(e):
+                    raise
+                return None
+        with ThreadPoolExecutor(2) as pool:
+            winners=list(filter(None,pool.map(claim,["alice","bob"])))
+        self.assertEqual(len(winners),1)
+        owner=winners[0]["owner"]
+        token=winners[0]["token"]
+        stale=dict(project=P,token=token)
+        self.api(path+"renew",stale,"eve",403)
+        self.api(path+"release",stale,"alice" if owner=="bob" else "bob",409)
+        time.sleep(1.1)
+        self.api(path+"renew",stale,owner,409)
+        new=claim("alice")
+        self.assertGreater(new["token"],token)
+        self.api(path+"release",stale,owner,409)
+        now=dict(project=P,token=new["token"])
+        self.api(path+"renew",now)
+        self.api(path+"release",now)
+
+    def test_mcp(self):
+        import asyncio
+        import httpx2
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+        async def run(who):
+            async with httpx2.AsyncClient(headers={"Authorization":"Bearer "+self.tokens[who]},
+                                          trust_env=False) as http:
+                async with streamable_http_client(self.url+"/mcp",http_client=http) as streams:
+                    async with ClientSession(*streams[:2]) as session:
+                        await session.initialize()
+                        self.assertEqual(len((await session.list_tools()).tools),15)
+                        async def call(tool,**args):
+                            r=await session.call_tool("gossip_"+tool,dict(project=P,**args))
+                            body=json.loads(r.content[0].text)
+                            if who in ("eve","limited"):
+                                self.assertTrue(r.is_error)
+                                self.assertEqual(body["status"],403)
+                                return
+                            self.assertFalse(r.is_error,body)
+                            self.assertTrue(body["untrusted"])
+                            return body["data"]
+                        if who in ("eve","limited"):
+                            await call("recall",q="handoff")
+                            await call("inbox",channel="project")
+                            return
+                        await call("join",capabilities=["test"])
+                        if who=="alice":
+                            await call("broadcast",kind="alert",body={"text":"mcp"},idempotency_key="mcp1")
+                            await call("handoff",text="handoff details")
+                        else:
+                            inbox=await call("wait",channel="project")
+                            self.assertIn("mcp",[e["body"].get("text") for e in inbox])
+                            self.assertTrue((await call("context",q="details"))["memories"]["results"])
+        for who in ["alice","bob","eve","limited"]:
+            asyncio.run(run(who))
+        self.sql("UPDATE agents SET seen=now()-interval '61 seconds' WHERE agent='bob'")
+        agents=self.api("/v1/agents?project="+P)
+        self.assertFalse(next(a for a in agents if a["agent"]=="bob")["online"])
+        self.api("/v1/context?project="+P,who="eve",status=403)
+
     def test_identity(self):
         self.api("/healthz", who=None)
         self.api("/readyz", who=None)

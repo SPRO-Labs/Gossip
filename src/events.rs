@@ -360,7 +360,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
     }
     Ok(())
 }
-async fn current(app: &App, a: &Agent) -> Result<()> {
+pub(super) async fn current(app: &App, a: &Agent) -> Result<()> {
     let now = identify(app, &a.token_hash).await?;
     ensure(
         now.project == a.project && now.agent == a.agent && now.channels == a.channels,
