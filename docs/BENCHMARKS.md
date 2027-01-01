@@ -520,3 +520,62 @@ and no individual admission exceeded 25 ms in these two trials. Keep the
 four-permit cap for the default pool. Shared host load varied and each run
 scheduled only four seconds of traffic. This does not prove a repeatable
 latency gain or satisfy the sustained SSD or LAN requirements.
+
+### One-minute durable trials, 2027-01-01
+
+Run the following command separately for each trial. Use the release setup
+above with a fresh synthetic project and disposable database each time.
+
+```sh
+scripts/bench --clients 100 --durable-seconds 60 --profile
+```
+
+The duration option selects only the durable workload. It accepts 1–60
+whole seconds, 100 identities and 1 KiB bodies. It excludes explicit
+sample counts, fanout, filtering and extras. Each second adds 250 writes
+to the schedule, up to 15,000. The same 16-worker limit applies. This mode
+reuses up to 16 loopback HTTP connections to avoid creating thousands of
+short-lived sockets. Each request carries its own actor's bearer token.
+The driver never retries or follows redirects. The existing sample-count
+mode still opens fresh connections, so compare like transports.
+
+Each `durable_window` covers up to ten seconds of original deadlines.
+A delayed ACK stays in the window where its send was due. `over_25ms`
+counts scheduled ACKs above 25 ms before rounding. The full-run percentiles
+use all observations directly. The benchmark exits nonzero on transport,
+receipt or replay errors. The timing target is reported separately from
+correctness. CI uses a one-second smoke run without timing thresholds.
+
+The same M1 and disposable Docker setup ran service `d2c3ccb` twice with
+fsync and synchronous commit enabled. Latencies and restart plus replay
+times are in ms. CPU and RSS are service snapshots after writes.
+
+| Run | Dispatch p99 | HTTP p99 | Scheduled p50 / p95 / p99 | Over 25 ms | ACKs/s | RSS KiB | CPU % | Replay ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 375.738 | 127.399 | 3.880 / 151.898 / 439.808 | 2107 | 250.0 | 10480 | 6.4 | 1250.311 |
+| B | 3595.245 | 333.979 | 28.421 / 1959.899 / 3659.709 | 7584 | 236.1 | 10048 | 11.8 | 1950.374 |
+
+Each cell shows scheduled p99 in ms and the count over 25 ms for
+2,500 writes. Column headings give seconds from the first deadline.
+
+| Run | 0–10 | 10–20 | 20–30 | 30–40 | 40–50 | 50–60 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 163.603 / 542 | 274.223 / 400 | 136.434 / 196 | 74.565 / 160 | 679.690 / 587 | 139.646 / 222 |
+| B | 616.051 / 575 | 552.069 / 330 | 101.873 / 201 | 1115.201 / 2154 | 1504.401 / 2213 | 3876.396 / 2111 |
+
+Counts of individual service phases over 25 ms can overlap within a write.
+
+| Run | Admission | Checkout | BEGIN | Write | COMMIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 953 | 31 | 16 | 64 | 19 |
+| B | 3933 | 178 | 61 | 336 | 125 |
+
+Both trials verified 15,000 appends and commits in PostgreSQL. All
+30,000 receipts matched ordered replay after forced process restart,
+with zero request errors. All twelve windows missed the 25 ms p99 target.
+Run B fell behind the schedule and finished below the requested rate.
+The host was heavily loaded. Dispatch includes time waiting for a free
+worker and can reflect slow requests as well as client scheduling.
+Project admission also frequently exceeded the budget. These observations
+cannot isolate a single cause. Storage was Docker-managed and the network
+was loopback. Sustained SSD and LAN acceptance remain open.

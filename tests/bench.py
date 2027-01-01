@@ -9,9 +9,11 @@ import platform
 import secrets
 import subprocess as sp
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
-from durable_bench import numbered, publish, verify_replay
+from durable_bench import (
+    DURABLE_RATE, numbered, persistent_posts, publish, scheduled_windows, verify_replay,
+)
 from service import P, Service
 from websockets.asyncio.client import connect
 
@@ -19,7 +21,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--clients", type=int, default=10, choices=(1, 10, 100, 1000))
 parser.add_argument("--bytes", type=int, default=1024, choices=(100, 1024, 16384))
 parser.add_argument("--rows", type=int, default=10000, choices=(10000, 100000, 1000000))
-parser.add_argument("--samples", type=int, default=30)
+length = parser.add_mutually_exclusive_group()
+length.add_argument("--samples", type=int, default=30)
+length.add_argument(
+    "--durable-seconds", type=int,
+    help="run only 1–60 seconds of scheduled 1 KiB durable writes at 250/s with 100 agents",
+)
 parser.add_argument(
     "--extras",
     action="store_true",
@@ -45,6 +52,11 @@ parser.add_argument(
     help="run only paced HTTP writes and forced restart replay",
 )
 args = parser.parse_args()
+if args.durable_seconds is not None:
+    if args.clients != 100 or args.bytes != 1024 or not 1 <= args.durable_seconds <= 60:
+        parser.error("durable-seconds requires 100 agents, 1 KiB and 1–60 seconds")
+    args.durable_only = True
+    args.samples = args.durable_seconds * DURABLE_RATE
 if args.durable_only and (args.paced_rate is not None or args.filtered or args.extras or args.clients == 1000):
     parser.error("durable-only runs separately with 1, 10 or 100 agents")
 if args.paced_rate is not None:
@@ -58,7 +70,7 @@ if args.filtered and args.clients not in (10, 100):
     parser.error("--filtered requires 10 or 100 clients")
 if args.extras and args.clients not in (10, 100):
     parser.error("--extras requires 10 or 100 clients")
-if not 5 <= args.samples <= 1000:
+if args.durable_seconds is None and not 5 <= args.samples <= 1000:
     parser.error("use between 5 and 1000 samples")
 if args.profile and args.clients == 1000:
     parser.error("1000 clients measures idle connections only")
@@ -300,7 +312,9 @@ class Bench(Service):
     def durable(self, event):
         if args.profile:
             self.sql("SELECT pg_stat_statements_reset()")
-        acks, elapsed, rate = publish(self.api, event, args.clients, args.samples)
+        transport = persistent_posts(self.url, self.tokens) if args.durable_seconds else nullcontext(self.api)
+        with transport as api:
+            acks, elapsed, rate = publish(api, event, args.clients, args.samples)
         stats("durable_dispatch", [(a.sent - a.due) * 1000 for a in acks])
         stats(
             "durable_http",
@@ -313,7 +327,16 @@ class Bench(Service):
             [(a.received - a.due) * 1000 for a in acks],
             elapsed,
             target_per_second=rate,
+            over_25ms=sum(a.received > a.due + 0.025 for a in acks),
         )
+        if args.durable_seconds:
+            for start, group in scheduled_windows(acks, rate):
+                stats(
+                    "durable_window",
+                    [(a.received - a.due) * 1000 for a in group],
+                    start_second=start,
+                    over_25ms=sum(a.received > a.due + 0.025 for a in group),
+                )
         if args.profile:
             self.write_profile()
         self.stop(crash=True)

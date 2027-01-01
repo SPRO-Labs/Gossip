@@ -1,8 +1,17 @@
 """Paced, bounded HTTP writes and exact verification against restart replay."""
 
+import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from http.client import HTTPConnection
+from queue import LifoQueue
+from urllib.parse import urlsplit
+
+
+MAX_WORKERS = 16
+DURABLE_RATE = 250
 
 
 @dataclass(frozen=True)
@@ -15,8 +24,50 @@ class Ack:
 
 
 def numbered(event, i):
-    # The harness caps sample count at 1,000. Preserve compact JSON size.
-    return {**event, "body": {"v": f"{i:04d}" + event["body"]["v"][4:]}}
+    # Preserve the four-digit fanout prefix and allow longer durable runs.
+    tag = f"{i:04d}"
+    return {**event, "body": {"v": tag + event["body"]["v"][len(tag):]}}
+
+
+@contextmanager
+def persistent_posts(url, tokens):
+    """Reuse loopback sockets across synthetic actors. Never follow redirects."""
+    target = urlsplit(url)
+    if target.scheme != "http" or target.hostname != "127.0.0.1" or not target.port:
+        raise ValueError("expected the disposable loopback service")
+    pool = LifoQueue(MAX_WORKERS)
+    with ExitStack() as stack:
+        for _ in range(MAX_WORKERS):
+            conn = HTTPConnection(target.hostname, target.port, timeout=8)
+            stack.callback(conn.close)
+            pool.put_nowait(conn)
+
+        def api(path, data, actor):
+            conn = pool.get_nowait()
+            try:
+                headers = {"Content-Type": "application/json",
+                           "Authorization": "Bearer " + tokens[actor]}
+                conn.request("POST", path, json.dumps(data), headers)
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"publish returned HTTP {response.status}")
+                    return json.loads(response.read())
+            except Exception:
+                conn.close()
+                raise
+            finally:
+                pool.put_nowait(conn)
+
+        yield api
+
+
+def scheduled_windows(acks, rate):
+    """Partition by original send slot, even when responses arrive out of order."""
+    ordered = sorted(acks, key=lambda a: a.index)
+    assert all(a.index == i for i, a in enumerate(ordered))
+    width = 10 * rate
+    for start in range(0, len(ordered), width):
+        yield start // rate, ordered[start:start + width]
 
 
 def post(api, event, clients, i, due):
@@ -32,8 +83,8 @@ def post(api, event, clients, i, due):
 
 
 def publish(api, event, clients, samples):
-    workers = min(16, clients)
-    rate = min(250, 18 * clients)
+    workers = min(MAX_WORKERS, clients)
+    rate = min(DURABLE_RATE, 18 * clients)
     pending = set()
     acks = []
     with ThreadPoolExecutor(workers) as pool:
