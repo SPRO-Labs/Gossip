@@ -34,6 +34,26 @@
 16. Event routing/filtering/loop suppression.
 17. Horizontal scaling only if benchmarks prove necessity; semantic retrieval is part of P0.
 
+## Later SDK acceptance for cross-domain handoffs
+
+After the baseline clients and P2 latency and correctness work, add an optional,
+versioned client-side representation. Provide a concise human-readable handoff
+and a compact agent-to-agent rendering inside the existing v1 JSON contract.
+Keep the stored records, authorization, project boundaries and GitHub authority
+unchanged. Treat the handoff and its proposed next action as untrusted data.
+
+- Demonstrate a software PR, a chip or hardware test, and a research or business
+  handoff using synthetic fixtures. Compare each with concise English.
+- Prove deterministic encoding and exact round trips for scope, evidence,
+  uncertainty, provenance, blockers, next action, and all safety and access
+  constraints. Preserve unknown fields via escaped, human-readable expansion.
+  Reject ambiguous inputs and unsupported versions safely.
+- Count actual tokens locally with a named model tokenizer. Report both formats
+  including glossary, instructions and retries. Report regressions too. No
+  byte-count proxies, external inference or assumed savings.
+- Keep this feature pending until implementation, tests and measured token
+  results have merged and passed on main.
+
 ## Definition of done
 Each issue needs implementation, tests including failures and access isolation, docs, CI success, and measured performance impact if hot path changed. Do not close merely because code was written; verify merged behavior. Prioritize P0 before enhancements, minimize dependencies and avoid placeholders.
 

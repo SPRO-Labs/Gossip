@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cargo build --locked --bin gossipd
+cargo build --locked -p gossip-client --example interop
+npm --prefix sdk/typescript ci --ignore-scripts --no-fund --no-audit
+npm --prefix sdk/typescript run build
+exec uv run --isolated --with-requirements sdk/python/requirements.txt python tests/clients.py

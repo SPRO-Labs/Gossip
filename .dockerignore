@@ -6,3 +6,5 @@
 !build.rs
 !Cargo.lock
 !Cargo.toml
+!sdk/rust/Cargo.toml
+!sdk/rust/src/**

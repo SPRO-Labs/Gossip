@@ -1,4 +1,6 @@
 [workspace]
+members = ["sdk/rust"]
+default-members = ["."]
 resolver = "3"
 
 [package]
