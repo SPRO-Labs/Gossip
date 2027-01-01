@@ -427,3 +427,47 @@ rose from 0.893 to 127.059 ms as the shared Python client processed more
 frames. The driver observed 20,047 of 20,117 candidate socket writes.
 Neither completion subset gives a valid full-run p99. The 1,000/s LAN
 target remains open.
+
+### Durable transaction phases, 2027-01-01
+
+Use `--durable-only` to skip fanout and retrieval. This keeps the paced
+HTTP driver, bounded concurrency, rate limits, forced service kill and
+exact replay checks. The profile includes a `durable_service` row when
+the binary exposes the process counters described in OPERATIONS.md.
+Set `BASELINE` to the absolute path of the saved `ee59b2c` binary for comparison
+with `dc823e9`. Run the commands separately from the candidate checkout.
+
+```sh
+scripts/bench --clients 100 --samples 1000 --durable-only --profile
+GOSSIP_BIN="$BASELINE" uv run --isolated --with websockets==17.4 python tests/bench.py --clients 100 --samples 1000 --durable-only --profile
+```
+
+These four release trials used the M1 and disposable Docker PostgreSQL
+setup above. Each scheduled 1,000 writes of 1 KiB to one project at 250/s
+with 100 synthetic identities and 16 workers. Both fsync and synchronous
+commit were on. Rows follow run order. Latencies are p50 / p95 / p99 in
+ms. CPU and RSS are snapshots after the writes.
+
+| Build | Dispatch | HTTP ACK | Scheduled ACK | ACKs/s | RSS KiB | CPU % | Replay ms |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Candidate A | 1.366 / 1.998 / 2.227 | 2.832 / 4.587 / 13.403 | 4.186 / 6.031 / 14.641 | 250.0 | 10,496 | 17.1 | 87.256 |
+| Main A | 3,579.707 / 3,835.591 / 3,879.674 | 53.593 / 446.916 / 712.625 | 3,639.058 / 3,897.864 / 3,943.566 | 131.4 | 10,624 | 9.8 | 347.637 |
+| Main B | 1.932 / 1,939.800 / 1,974.144 | 24.591 / 217.882 / 627.571 | 26.406 / 2,004.519 / 2,036.628 | 167.0 | 10,800 | 9.2 | 155.802 |
+| Candidate B | 29.238 / 603.355 / 638.963 | 40.700 / 156.168 / 200.535 | 95.717 / 668.042 / 707.508 | 217.5 | 10,736 | 12.1 | 373.358 |
+
+Each phase below shows total elapsed ms across successful transactions
+and the number of individual phase durations above 25 ms. Times can
+overlap across requests. Main did not expose these counters.
+
+| Build | Pool acquisition | BEGIN | Ordered write | COMMIT |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate A | 367.851 / 0 | 282.438 / 0 | 509.440 / 0 | 451.326 / 0 |
+| Candidate B | 15,107.223 / 205 | 1,910.199 / 1 | 12,320.961 / 148 | 3,091.197 / 2 |
+
+All 4,000 receipts matched restart replay with zero request errors. Only
+the first trial met the scheduled p99 threshold. In candidate B the pool
+and write phases frequently exceeded the entire budget. Write time includes
+project lock waits and SQL execution together. The measurements cannot
+attribute contention to the lock alone. Dispatch also fell behind, and
+shared host load varied. These samples establish neither a sustained SSD
+result nor a speedup from instrumentation.
