@@ -15,22 +15,22 @@ const TOOLS: [(&str, &str, &str); 15] = [
     (
         "send",
         "Publish to a granted channel or dm:recipient",
-        "channel! kind! body! idempotency_key! refs",
+        "channel! kind! body! idempotency_key! refs capability",
     ),
     (
         "broadcast",
         "Publish a durable project message",
-        "kind! body! idempotency_key! refs",
+        "kind! body! idempotency_key! refs capability",
     ),
     (
         "inbox",
         "Replay visible events after a cursor",
-        "channel after limit",
+        "channel after limit kind capability",
     ),
     (
         "wait",
         "Poll up to five seconds for visible events",
-        "channel after limit",
+        "channel after limit kind capability",
     ),
     (
         "remember",
@@ -98,13 +98,14 @@ async fn call(app: &App, a: &Agent, tool: &str, mut args: Value) -> Result<Value
         }
         "wait" | "inbox" => {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut reader = a.clone();
             loop {
-                let data = events::inbox(app, a, parse(args.clone())?).await?;
+                let data = events::inbox(app, &reader, parse(args.clone())?).await?;
                 if tool == "inbox" || data != json!([]) || tokio::time::Instant::now() >= deadline {
                     return Ok(data);
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                events::current(app, a).await?;
+                reader = events::current(app, a).await?;
             }
         }
         "remember" | "handoff" => {

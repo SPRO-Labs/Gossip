@@ -44,6 +44,7 @@ struct Agent {
     agent: String,
     channels: Vec<String>,
     token_hash: Vec<u8>,
+    capabilities: Vec<String>,
 }
 impl Agent {
     fn scope(&self, project: &str) -> Result<()> {
@@ -92,7 +93,7 @@ fn digest(headers: &HeaderMap) -> Result<Vec<u8>> {
 }
 async fn identify(app: &App, hash: &[u8]) -> Result<Agent> {
     sqlx::query_as(
-        "SELECT project,agent,channels,token_hash FROM agents WHERE token_hash=$1 AND NOT revoked",
+        "SELECT project,agent,channels,token_hash,capabilities FROM agents WHERE token_hash=$1 AND NOT revoked",
     )
     .bind(hash)
     .fetch_optional(&app.db)

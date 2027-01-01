@@ -214,6 +214,68 @@ class Service(unittest.TestCase):
             stats = self.api("/metrics", who="sender")["process"]
             self.assertEqual(stats["transient_queued"], 0)
 
+    def test_filters(self):
+        path = "/v1/events"
+        query = path + "?project=" + P + "&channel=project"
+        selection = dict(project=P, channels=["project"], kind="review", capability="audit")
+        request = dict(type="subscribe", **selection)
+        publish = dict(project=P, channel="project", kind="review", body={}, capability="audit")
+
+        def frame(ws):
+            return json.loads(ws.recv(timeout=4))
+
+        def send(key, **changes):
+            return self.api(path, dict(publish, idempotency_key=key, **changes))["seq"]
+
+        self.api("/v1/agents/join", dict(project=P, capabilities=["audit"]), "bob")
+        self.api(query + "&capability=audit", status=403)
+        self.api(query + "&kind=", who="bob", status=400)
+        self.api(path, dict(publish, durable=False, capability="*"), status=400)
+        with self.stream("alice") as denied:
+            denied.send(json.dumps(request))
+            self.assertEqual(frame(denied)["status"], 403)
+        # A self-declared capability never grants access to a channel.
+        self.api("/v1/agents/join", dict(project=P, capabilities=["audit"]), "limited")
+        self.api(query + "&capability=audit", who="limited", status=403)
+        ordinary = send("ordinary", capability=None)
+        send("different", kind="other")
+        first = send("selected")
+        self.api(path, dict(publish, idempotency_key="selected", capability="other"), status=409)
+        target = query + "&kind=review&capability=audit"
+        self.assertEqual([r["seq"] for r in self.api(target + "&limit=1", who="bob")], [first])
+        self.assertEqual([r["seq"] for r in self.api(query + "&kind=review", who="bob")], [ordinary])
+        self.api(target + "&after=" + str(ordinary), who="bob", status=403)
+        self.api(query + "&after=" + str(first), who="bob", status=403)
+        context = self.api("/v1/context?project=" + P, who="bob")
+        self.assertFalse(any("capability" in e for e in context["recent"]))
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(request))
+            self.assertEqual(frame(ws)["cursor"], 0)
+            self.assertEqual(frame(ws)["event"]["seq"], first)
+            ws.send(json.dumps(dict(type="ack", seq=first)))
+            self.assertEqual(frame(ws)["type"], "acked")
+            for changes in ({"kind": "other"}, {"capability": None}, {"capability": "other"}, {}):
+                self.api(path, dict(publish, durable=False, **changes))
+            live = frame(ws)["event"]
+            self.assertEqual((live["kind"], live["capability"]), ("review", "audit"))
+            self.api("/v1/agents/join", dict(project=P, capabilities=[]), "bob")
+            self.api(path, dict(publish, durable=False))
+            self.assertEqual(frame(ws)["status"], 403)
+        second = send("offline")
+        self.stop(crash=True)
+        self.start()
+        self.api("/v1/agents/join", dict(project=P, capabilities=["audit"]), "bob")
+        with self.stream("bob") as ws:
+            ws.send(json.dumps(request))
+            self.assertEqual(frame(ws)["cursor"], first)
+            self.assertEqual(frame(ws)["event"]["seq"], second)
+            ws.send(json.dumps(dict(type="ack", seq=ordinary)))
+            self.assertEqual(frame(ws)["status"], 403)
+        for changes in ({"kind": "other"}, {"capability": None}):
+            with self.stream("bob") as ws:
+                ws.send(json.dumps(dict(request, **changes)))
+                self.assertEqual(frame(ws)["cursor"], 0)
+
     def test_memory(self):
         path="/v1/memories"
         link="https://github.com/SPRO-Labs/Gossip/issues/6"
@@ -347,10 +409,14 @@ class Service(unittest.TestCase):
                         await call("join",capabilities=["test"])
                         if who=="alice":
                             await call("broadcast",kind="alert",body={"text":"mcp"},idempotency_key="mcp1")
+                            await call("broadcast",kind="check",capability="test",body={},idempotency_key="mcp2")
                             await call("handoff",text="handoff details")
                         else:
                             inbox=await call("wait",channel="project")
                             self.assertIn("mcp",[e["body"].get("text") for e in inbox])
+                            self.assertFalse(any("capability" in e for e in inbox))
+                            selected=await call("wait",channel="project",kind="check",capability="test")
+                            self.assertEqual([e["kind"] for e in selected],["check"])
                             self.assertTrue((await call("context",q="details"))["memories"]["results"])
         for who in ["alice","bob","eve","limited"]:
             asyncio.run(run(who))
