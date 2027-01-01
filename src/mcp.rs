@@ -40,7 +40,7 @@ const TOOLS: [(&str, &str, &str); 16] = [
     (
         "remember",
         "Save an unverified observation",
-        "kind! text! refs ttl_seconds",
+        "kind! text! refs ttl_seconds conflicts_with",
     ),
     ("recall", "Search untrusted observations", "q ref limit"),
     ("forget", "Expire your own memory", "id!"),
@@ -56,7 +56,7 @@ const TOOLS: [(&str, &str, &str); 16] = [
     (
         "handoff",
         "Save a compact untrusted handoff",
-        "text! refs ttl_seconds",
+        "text! refs ttl_seconds conflicts_with",
     ),
     (
         "context",
@@ -72,7 +72,7 @@ fn list() -> Vec<Value> {
             let key=arg.trim_end_matches('!');
             if arg.ends_with('!'){required.push(key);}
             fields[key]=match key{
-                "from_seq"|"limit"|"id"|"after"|"token"|"ttl_seconds"=>json!({"type":"integer"}),
+                "conflicts_with"|"from_seq"|"limit"|"id"|"after"|"token"|"ttl_seconds"=>json!({"type":"integer"}),
                 "forwarding"=>json!({"type":"object","additionalProperties":false,
                     "properties":{"channels":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8,"uniqueItems":true},
                     "max_hops":{"type":"integer","minimum":1,"maximum":8},

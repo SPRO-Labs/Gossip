@@ -22,8 +22,9 @@ No required NATS, Redis, separate vector DB, GPU, LLM or dashboard. Add services
 - agents(agent_id, principal_id, project, capabilities, last_seen)
 - events(seq INTEGER PRIMARY KEY, org_id, project_id, channel, sender_id, kind, body_json, refs_json, idempotency_key, created_at, expiry)
 - consumer_offsets(principal, project, subscription, last_ack_seq)
-- memories(id, org_id, project, author, kind, text, refs_json, verification_state, created_at, updated_at, expires_at, superseded_by)
-- memories_fts via PostgreSQL PostgreSQL full-text search (GIN/tsvector), transactionally kept in sync
+- memories holds attributed project observations, expiration, supersession, explicit conflict links and model-versioned embeddings.
+- PostgreSQL maintains a GIN index over generated tsvector terms. The active_memory view excludes retired rows and attributes one active conflict report per result.
+- memory_replacements preserves the original ID and author until the replacement is pruned. It stores no message content.
 - leases(resource, org, project, owner, fencing_token, expires_at)
 - audit(id, actor, action, scope, timestamp) without secrets.
 Indexes on scoped event sequence, idempotency and memory fields.

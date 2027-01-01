@@ -129,6 +129,32 @@ and optional q, ref (exact HTTPS URL) and limit (1–50). Only the author
 can PATCH with project and either expire=true or superseded_by naming a
 newer active memory. Use the project grant. References are data only.
 
+To dispute a claim, include `conflicts_with` with the active memory's
+integer ID on POST, MCP remember or MCP handoff. The target must belong
+to the same project. A missing, inactive or out-of-scope target returns
+404 over HTTP. Both active records then show `conflict: true`, the
+report's ID and author (`report_id`, `reported_by`) and `target_id`.
+If several reports apply, a record shows its own active report first,
+otherwise the newest incoming one. A report stops applying as soon as
+either record expires or is superseded. False means no active explicit
+report. Every observation stays unverified and untrusted, including
+reports and replacements. Ranking confers no authority.
+
+GET /v1/memories/{id}/status uses the same project grant, omits text and
+references, and shows `superseded: false` for active records. After a
+replacement it returns the old ID, author, project, trust flags,
+`superseded: true` and `superseded_by` only while that direct replacement
+is active. Otherwise it returns 404. Ordinary GET and search never return
+retired records.
+
+Without q, browse by descending ID. With q, full-text matches use normalized
+cover density, a 0.08 bonus for a multi-term phrase and a freshness bonus
+of 0.04 divided by (1 + age in days / 30). Higher IDs break ties.
+With semantic results, each list contributes up to max(10, limit) scoped
+candidates. Sum 1 / (10 + one-based rank) per ID across lists, prefer
+lexical results on ties, then truncate to limit. The exact reference
+filter applies independently to both lists. Context uses the same ranking.
+
 Embeddings are disabled by default. To opt in set GOSSIP_EMBED_URL to the
 full loopback endpoint, GOSSIP_MODEL to a versioned model identifier and
 GOSSIP_DIM to 1–4096. It accepts OpenAI-compatible embeddings requests
