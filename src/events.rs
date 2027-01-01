@@ -125,6 +125,7 @@ async fn send(
     publish(&app, &a, p).await.map(Json)
 }
 pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
+    let start = std::time::Instant::now();
     a.scope(&p.project)?;
     if let Some(to) = p.channel.strip_prefix("dm:") {
         check(name(to))?;
@@ -173,6 +174,7 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
             .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
     };
     tx.commit().await?;
+    app.limits.commit(start);
     feed.changes.send_replace(());
     Ok(json!({"durable":true,"seq":id,"id":id.to_string()}))
 }
@@ -206,6 +208,11 @@ async fn validate_cursor(app: &App, a: &Agent, channels: &[String], cursor: i64)
     if cursor == 0 {
         return Ok(());
     }
+    let floor: i64 = sqlx::query_scalar("SELECT pruned_through FROM projects WHERE project=$1")
+        .bind(&a.project)
+        .fetch_one(&app.db)
+        .await?;
+    ensure(cursor > floor, StatusCode::GONE)?;
     let valid = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM events WHERE project=$1 AND channel=ANY($2) AND seq=$3)",
     )
@@ -295,12 +302,14 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             _=changes.changed(),if !channels.is_empty()=>{}
             item=rx.recv(),if !channels.is_empty()=>{
                 let Ok(v)=item else{
+                    app.limits.lag.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                     write(ws,json!({"type":"lagged","reconnect":true,"cursor":cursor})).await?;
                     break
                 };
                 if channels.iter().any(|c|v["channel"]==*c){
                     current(app,a).await?;
                     write(ws,json!({"type":"event","event":*v})).await?;
+                    app.limits.delivered.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                 }
                 continue
             }
@@ -311,6 +320,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                     Message::Ping(_)|Message::Pong(_)=>continue,
                     _=>break
                 };
+                app.limits.charge(a,true)?;
                 current(app,a).await?;
                 match serde_json::from_str(&text).map_err(|_|Error(StatusCode::BAD_REQUEST))?{
                     Frame::Subscribe{project,channels:mut next,cursor:from}=>{
@@ -339,7 +349,7 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                     Frame::Ack{seq}=>{
                         check(seq>0&&seq<=cursor&&!channels.is_empty())?;
                         validate_cursor(app,a,&channels,seq).await?;
-                        sqlx::query("INSERT INTO offsets VALUES($1,$2,$3,$4) ON CONFLICT(project,agent,channels) DO UPDATE SET cursor=greatest(offsets.cursor,excluded.cursor)")
+                        sqlx::query("INSERT INTO offsets(project,agent,channels,cursor) VALUES($1,$2,$3,$4) ON CONFLICT(project,agent,channels) DO UPDATE SET updated_at=now(),cursor=greatest(offsets.cursor,excluded.cursor)")
                             .bind(&a.project).bind(&a.agent).bind(&channels).bind(seq).execute(&app.db).await?;
                         write(ws,json!({"type":"acked","seq":seq})).await?;
                     }
@@ -353,6 +363,9 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
             let rows = page(app, a, &channels, cursor, 16).await?;
             pending = rows.len() == 16;
             for event in rows {
+                app.limits
+                    .delivered
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 cursor = event["seq"].as_i64().unwrap();
                 write(ws, json!({"type":"event","event":event})).await?;
             }

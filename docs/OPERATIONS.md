@@ -1,0 +1,91 @@
+# Single-node operations
+
+Use a dedicated PostgreSQL 17 database with pgvector and UTF-8, fsync on,
+autovacuum on, and a local SSD. Keep WAL and checkpoints under PostgreSQL
+control. Monitor WAL, replication slots, checkpoint duration, free space
+and vacuum progress. Size max_wal_size and checkpoint_timeout from measured
+write load. A single service instance owns ephemeral fanout and the indexing
+worker. Do not run replicas against the same database.
+
+## Installation
+
+* Native Linux or macOS: `cargo build --locked --release --bin gossipd`.
+  Install that binary, create the vector extension as a database administrator,
+  and give a dedicated non-superuser USAGE and CREATE on its private database's
+  public schema. The service owns its tables. Do not grant other applications
+  access to this schema. Tenant isolation is enforced by the service. Direct
+  SQL access is administrative. Migrations run at startup under the SQLx
+  migration lock. Back up before changing versions.
+* For systemd install deploy/gossip.service, the binary under /usr/local/bin
+  and a root-only /etc/gossip.env containing DATABASE_URL. Use a TLS-verified
+  database connection if remote. Use systemctl daemon-reload and start
+  gossip.service. Inspect journalctl -u gossip.service and GET /readyz.
+* For Docker Compose copy .env.example to a private mode 0600 .env, populate
+  both passwords with different random 32-byte hex strings, and select a free
+  loopback port. Run `docker compose up --build -d`, then check the health
+  endpoints. The database port stays internal. Initial SQL runs on first volume
+  creation only. A changed .env does not rotate existing credentials. Use
+  `docker compose stop` to retain the volume. Never log expanded configuration.
+* Default loopback only. For remote agents use a private VPN or a TLS
+  reverse proxy with WebSocket upgrade support, header/body timeouts and
+  connection limits. Keep Authorization headers out of logs. Never expose
+  PostgreSQL, metrics or a plaintext application listener to the Internet.
+  GOSSIP_ALLOW_REMOTE=yes is required for non-loopback binding.
+
+## Access and incidents
+
+Use an operator-controlled random bearer per agent as described in README.
+Use parameter binding for provisioning. The projects key is the exact
+org/repo pair. Grant project for shared memory, roster and leases, direct
+for direct messaging, or individual channel names. Reserve metrics for
+trusted operators because it includes process-wide counters. No agent
+can create grants. Do not recycle agent identities.
+
+If a token leaks, set revoked=true immediately, terminate affected clients,
+replace the digest, check audit entries and review project activity before
+reenabling. Stream credentials are rechecked on input, on delivery batches
+and every five seconds. Already in-flight data cannot be recalled. Rotate
+database credentials separately and restart the service if exposed.
+Treat body, refs, agent capabilities and recalled text as untrusted input.
+Never automatically execute a tool or visit a URL based on these values.
+
+## Limits and retention
+
+Start with GOSSIP_POOL=8 (2–64). Budget PostgreSQL connections for operators
+and backups. Pool acquisition times out after 3 s, statements after 4 s.
+Track /metrics with a metrics-granted bearer. Compare deltas for durable_acks,
+publish_us_total, ws_delivered, lagged and rate_denied. RSS is KiB on Linux,
+null elsewhere. Counters reset at restart. Investigate high pool utilization
+before increasing the limit. Overload returns 429. Use jittered retry for
+reads and idempotent publishes only. Limits are process-local, 20 writes/s
+(burst 40, includes MCP POST and WS commands), 60 reads/s (burst 120),
+96 concurrent API requests, 1024 streams and 4096 recently active tokens.
+
+Event retention is unlimited unless GOSSIP_RETENTION_DAYS is set (1–36500).
+Set it beyond the maximum offline/retry window. After pruning, idempotency
+keys can be reused and a stale cursor can yield 410. Reconcile against
+an archive before requesting retained history from zero. Expired memories
+are hidden immediately. Every 30 seconds the service prunes up to 512 expired
+memories, 512 day-old expired leases and 512 audit entries older than 90
+days. Configured retention also prunes up to 2048 events and 512 old cursor
+rows per pass. This is not a disk quota. Monitor backlog and capacity.
+Non-expiring memories persist. Embedding outages leave lexical lookup usable.
+
+## Recovery drill
+
+Use matching PostgreSQL client tools. Set PGUSER, PGHOST, PGPORT,
+PGDATABASE and a private PGPASSFILE in a trusted operator environment.
+Run `scripts/backup /secure/new-directory` for a consistent custom-format
+snapshot. Encrypt and restrict access to archives, which include token
+digests and private project content. Validate restores regularly.
+
+Use `scripts/restore /secure/new-directory fresh_database` on a separate
+trusted cluster with pgvector installed and sufficient privileges. It
+creates a new database and stops if it already exists. Run as the intended
+owner or restore appropriate ownership and grants separately. Verify
+migration history, readiness, known event IDs, offsets, leases, revocations
+and scoped recall with embedding disabled before switching clients.
+Revoke credentials and invalidate leases issued after the snapshot. Advance
+fence and event sequences beyond all previously issued values before reuse
+of a restored production namespace. A snapshot alone cannot recover later
+commits. Use WAL archiving and test point-in-time recovery where required.

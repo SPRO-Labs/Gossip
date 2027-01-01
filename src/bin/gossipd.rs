@@ -61,6 +61,16 @@ async fn serve() -> Result<(), &'static str> {
     if ready(State(app.clone())).await != StatusCode::OK {
         return Err("database readiness");
     }
+    let days = env::var("GOSSIP_RETENTION_DAYS")
+        .ok()
+        .map(|v| {
+            v.parse()
+                .ok()
+                .filter(|n| (1..=36500).contains(n))
+                .ok_or("retention")
+        })
+        .transpose()?;
+    let maintenance = tokio::spawn(gossip::ops::maintain(app.clone(), days));
     let routes = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
@@ -81,6 +91,7 @@ async fn serve() -> Result<(), &'static str> {
     if let Some(worker) = worker {
         worker.await.map_err(|_| "embedding worker")?;
     }
+    maintenance.await.map_err(|_| "maintenance")?;
     db.close().await;
     Ok(())
 }
