@@ -28,7 +28,7 @@ parser.add_argument(
 parser.add_argument(
     "--profile",
     action="store_true",
-    help="count PostgreSQL identity lookups during fanout in the disposable database",
+    help="profile fanout authorization and durable writes in the disposable database",
 )
 parser.add_argument(
     "--filtered",
@@ -221,6 +221,8 @@ class Bench(Service):
                     ws.send(json.dumps({"type": "heartbeat"}))
                     assert json.loads(ws.recv(timeout=8))["type"] == "pong"
 
+        if args.profile:
+            self.sql("SELECT pg_stat_statements_reset()")
         acks, elapsed, rate = publish(self.api, event, args.clients, args.samples)
         stats("durable_dispatch", [(a.sent - a.due) * 1000 for a in acks])
         stats(
@@ -235,6 +237,8 @@ class Bench(Service):
             elapsed,
             target_per_second=rate,
         )
+        if args.profile:
+            self.write_profile()
         self.stop(crash=True)
         t = now()
         self.start()
@@ -270,6 +274,32 @@ class Bench(Service):
         self.ann()
         if args.extras:
             self.outage()
+
+    def write_profile(self):
+        # Return only aggregate counters, never query text or parameters.
+        rows = self.sql("""WITH measured AS (
+            SELECT CASE
+                WHEN query LIKE 'SELECT FROM projects%FOR UPDATE%' THEN 'lock'
+                WHEN query LIKE 'INSERT INTO events%' THEN 'insert'
+                WHEN query LIKE 'UPDATE projects SET head%' THEN 'advance'
+                WHEN query LIKE 'WITH locked_project AS%' THEN 'append'
+                WHEN query = 'COMMIT' THEN 'commit'
+            END AS phase, calls, total_exec_time
+            FROM pg_stat_statements WHERE toplevel
+        )
+        SELECT phase,sum(calls),sum(total_exec_time) FROM measured
+        WHERE phase IS NOT NULL GROUP BY phase ORDER BY phase""")
+        phases = {}
+        for line in rows.splitlines():
+            phase, calls, ms = line.split("|")
+            phases[phase] = {"calls": int(calls), "db_exec_ms": round(float(ms), 3)}
+        report(test="durable_profile", phases=phases)
+        writes = {k: v["calls"] for k, v in phases.items() if k != "commit"}
+        # Support measuring the same harness against the three-command baseline.
+        assert writes in (
+            {"append": args.samples},
+            {k: args.samples for k in ("lock", "insert", "advance")},
+        ), writes
 
     def direct(self, event):
         # Measure sender acknowledgements separately from receipt by a live reader.
