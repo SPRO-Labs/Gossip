@@ -9,9 +9,9 @@ import platform
 import secrets
 import subprocess as sp
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
+from durable_bench import numbered, publish, verify_replay
 from service import P, Service
 from websockets.asyncio.client import connect
 
@@ -190,11 +190,10 @@ class Bench(Service):
             start = now()
             for i in range(args.samples):
                 t = now()
-                msg = dict(event, durable=False)
+                msg = dict(numbered(event, i), durable=False)
                 readers = clients
                 if args.filtered:
                     msg["capability"] = groups[i % 2]
-                    msg["body"] = {"v": f"{i:04d}" + body["v"][4:]}
                     readers = clients[i % 2 :: 2]
                 self.api("/v1/events", msg, f"a{i % args.clients}")
                 for ws in readers:
@@ -222,36 +221,25 @@ class Bench(Service):
                     ws.send(json.dumps({"type": "heartbeat"}))
                     assert json.loads(ws.recv(timeout=8))["type"] == "pong"
 
-        # At most 16 concurrent publishers. Pace within the actual write quota.
-        def post(i):
-            t = now()
-            receipt = self.api(
-                "/v1/events",
-                dict(event, idempotency_key=f"b{i}"),
-                f"a{i % args.clients}",
-            )
-            return (now() - t) * 1000, receipt["seq"]
-
-        with ThreadPoolExecutor(min(16, args.clients)) as pool:
-            start = now()
-            jobs = []
-            for i in range(args.samples):
-                time.sleep(max(0, i / min(250, 18 * args.clients) - (now() - start)))
-                jobs.append(pool.submit(post, i))
-            results = [job.result() for job in jobs]
-        stats("durable_http", [r[0] for r in results], now() - start, **self.usage())
+        acks, elapsed, rate = publish(self.api, event, args.clients, args.samples)
+        stats("durable_dispatch", [(a.sent - a.due) * 1000 for a in acks])
+        stats(
+            "durable_http",
+            [(a.received - a.sent) * 1000 for a in acks],
+            elapsed,
+            **self.usage(),
+        )
+        stats(
+            "durable_scheduled_ack",
+            [(a.received - a.due) * 1000 for a in acks],
+            elapsed,
+            target_per_second=rate,
+        )
         self.stop(crash=True)
         t = now()
         self.start()
-        seen = []
-        while len(seen) < len(results):
-            page = self.api(
-                f"/v1/events?project={P}&after={seen[-1] if seen else 0}&limit=200"
-            )
-            assert page
-            seen.extend(e["seq"] for e in page)
-        assert seen == sorted(r[1] for r in results) and len(set(seen)) == len(results)
-        report(test="restart_replay", rows=len(seen), ms=round(1000 * (now() - t), 3))
+        last = verify_replay(self.api, event, args.clients, acks)
+        report(test="restart_replay", rows=len(acks), ms=round(1000 * (now() - t), 3))
         for first in range(1, args.rows + 1, 10000):
             time.sleep(0.05)
             self.sql(f"""INSERT INTO memories(project,author,kind,content,refs)
@@ -276,7 +264,7 @@ class Bench(Service):
         )
         if args.extras:
             self.direct(event)
-            self.slow_reader(seen[-1])
+            self.slow_reader(last)
             self.forwarding(event)
             self.restore()
         self.ann()
