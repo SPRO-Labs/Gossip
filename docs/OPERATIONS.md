@@ -115,3 +115,14 @@ Allow for a scan of the events table and a write lock during startup.
 Forwarding requires explicit opt-in on new durable events. Existing rows
 remain replayable and cannot be forwarded through the new operation.
 Forwarding TTL only limits new copies. Use event retention for deletion.
+
+## Memory upgrade
+
+Migration 0008 locks and scans memories to add a same-project conflict
+reference and index. Stop the previous binary and back up before upgrading.
+The migration copies outstanding supersession links into memory_replacements.
+It cannot recover links whose original rows were already pruned. The mapping
+retains project, old ID, author and replacement ID without content, references
+or embeddings. It becomes unreadable through the API when the replacement
+retires and is deleted when that replacement is pruned. Include this table
+in backups and verify a known replacement after restore.

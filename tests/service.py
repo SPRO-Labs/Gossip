@@ -367,6 +367,59 @@ class Service(unittest.TestCase):
         self.sql(f"UPDATE agents SET revoked=true WHERE project='{project}' AND agent='writer'")
         self.api(route, dict(attempt,channel="two",idempotency_key="revoked"), "relay", 403)
 
+    def test_claims(self):
+        path = "/v1/memories"
+        entry = dict(project=P, kind="observation", text="synthetic probe drift improved")
+        original = self.api(path, entry)["id"]
+        item = f"{path}/{original}"
+        claim = dict(entry, text="synthetic probe drift increased", conflicts_with=original,
+                     refs=[dict(kind="report",url="https://example.invalid/drift")])
+        self.api(path, dict(claim,project="other/gossip"), "eve", 404)
+        self.api(path, dict(claim,verification="verified"), "bob", 422)
+        self.api(path, claim, "limited", 403)
+        report = self.api(path, claim, "bob")["id"]
+        rows = self.api(path+"?project="+P+"&q=drift")["results"]
+        self.assertEqual({row["id"] for row in rows}, {original,report})
+        for row in rows:
+            self.assertTrue(row["untrusted"] and row["conflict"])
+            self.assertEqual(row["verification"], "unverified")
+            self.assertEqual((row["report_id"], row["reported_by"], row["target_id"]),
+                             (report, "bob", original))
+        scoped = self.api(path+"?project="+P+"&q=probe&ref=https://example.invalid/drift")
+        self.assertEqual([row["id"] for row in scoped["results"]], [report])
+        active = self.api(item+"/status", who="bob")
+        self.assertNotIn("text", active)
+        self.assertNotIn("refs", active)
+        self.assertFalse(active["superseded"])
+        self.api(item+"/status", who="eve", status=404)
+        self.api(item+"/status", who="limited", status=403)
+        self.api(f"{path}/{report}", dict(project=P, expire=True), "bob", method="PATCH")
+        self.assertFalse(self.api(item)["conflict"])
+        next_report = self.api(path, claim, "bob")["id"]
+        replacement = self.api(path, dict(entry,text="probe drift pending"))["id"]
+        change = dict(project=P,superseded_by=replacement)
+        self.api(item, change, "bob", 404, "PATCH")
+        self.assertTrue(self.api(item, change, method="PATCH")["superseded"])
+        self.api(path, claim, "bob", 404)
+        self.assertFalse(self.api(f"{path}/{next_report}")["conflict"])
+        self.api(item, status=404)
+        self.stop(crash=True)
+        self.start()
+        for _ in range(40):
+            if self.sql(f"SELECT count(*) FROM memories WHERE id={original}") == "0":
+                break
+            time.sleep(.1)
+        else:
+            self.fail("superseded text was not pruned")
+        status = self.api(item+"/status", who="bob")
+        self.assertTrue(status["superseded"] and status["untrusted"])
+        self.assertEqual(status["superseded_by"], replacement)
+        self.assertNotIn("text", status)
+        self.api(item+"/status", who="eve", status=404)
+        self.api(f"{path}/{replacement}", dict(project=P,expire=True), method="PATCH")
+        self.api(item+"/status", status=404)
+        self.api(f"{path}/{next_report}", dict(project=P,expire=True), "bob", method="PATCH")
+
     def test_memory(self):
         path="/v1/memories"
         link="https://github.com/SPRO-Labs/Gossip/issues/6"
@@ -404,7 +457,7 @@ class Service(unittest.TestCase):
                     self.send_error(503)
                     return
                 size=body["dimensions"] if self.state=="online" else 1
-                topic=any(t in body["input"] for t in ("kitten","feline"))
+                topic=body["input"] in ("kitten","feline")
                 v=([1,0] if topic else [0,1])+[0]*(size-2)
                 self.send_response(200)
                 self.end_headers()
@@ -437,6 +490,23 @@ class Service(unittest.TestCase):
         search=lambda:self.api(path+"?project="+P+"&q=feline")
         eventually(lambda:search()["mode"]=="hybrid")
         self.assertEqual([x["id"] for x in search()["results"]],[row])
+        report=self.api(path,dict(project=P,kind="report",text="uncertain species",
+                                 conflicts_with=row),"bob")["id"]
+        semantic=search()["results"][0]
+        self.assertTrue(semantic["conflict"] and semantic["untrusted"])
+        self.assertEqual(semantic["report_id"],report)
+        missing=self.api(path+"?project="+P+"&q=feline&ref=https://example.invalid/other")
+        self.assertEqual(missing["results"],[])
+        # The newer row wins lexically but only the first row matches both lists.
+        other=self.api(path,dict(project=P,kind="note",text="kitten index"))["id"]
+        eventually(lambda:self.sql(f"SELECT model FROM memories WHERE id={other}")=="v1")
+        one=path+"?project="+P+"&q=kitten&limit=1"
+        self.assertEqual([h["id"] for h in self.api(one)["results"]],[row])
+        Provider.state="offline"
+        fallback=self.api(one)
+        self.assertEqual(fallback["mode"],"lexical")
+        self.assertEqual([h["id"] for h in fallback["results"]],[other])
+        Provider.state="online"
         restart("v2",3)
         eventually(lambda:self.sql(f"SELECT model,vector_dims(embedding) FROM memories WHERE id={row}")=="v2|3")
         self.api(path+"/"+str(row),dict(project=P,expire=True),method="PATCH")
@@ -509,14 +579,17 @@ class Service(unittest.TestCase):
                                               idempotency_key="mcp3")
                             ack=await call("forward",from_seq=source["seq"],channel="review",idempotency_key="mcp4")
                             self.assertEqual((await call("inbox",channel="review"))[0]["seq"],ack["seq"])
-                            await call("handoff",text="handoff details")
+                            note=await call("handoff",text="handoff details")
+                            await call("remember",kind="report",text="disputed details",conflicts_with=note["id"])
                         else:
                             inbox=await call("wait",channel="project")
                             self.assertIn("mcp",[e["body"].get("text") for e in inbox])
                             self.assertFalse(any("capability" in e for e in inbox))
                             selected=await call("wait",channel="project",kind="check",capability="test")
                             self.assertEqual([e["kind"] for e in selected],["check"])
-                            self.assertTrue((await call("context",q="details"))["memories"]["results"])
+                            results=(await call("context",q="details"))["memories"]["results"]
+                            self.assertEqual(len(results),2)
+                            self.assertTrue(all(r["conflict"] and r["untrusted"] for r in results))
         self.sql("UPDATE agents SET channels=ARRAY['project','direct','review'] WHERE agent='alice'")
         try:
             for who in ["alice","bob","eve","limited"]:

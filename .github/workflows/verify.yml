@@ -31,4 +31,5 @@ jobs:
       - run: scripts/test-sdks
       - run: npm --prefix sdk/typescript audit
       - run: cargo build --locked --release
+      - run: python3 tests/retrieval.py --check
       - run: scripts/bench --clients 1 --bytes 100 --samples 5 --rows 10000
