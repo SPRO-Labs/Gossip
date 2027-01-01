@@ -1,3 +1,4 @@
+mod events;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -10,17 +11,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct App {
     pub db: PgPool,
+    hub: Arc<events::Hub>,
     pub stop: watch::Sender<bool>,
 }
 impl App {
     pub fn new(db: PgPool) -> Self {
         Self {
             db,
+            hub: Arc::default(),
             stop: watch::channel(false).0,
         }
     }
@@ -30,6 +34,7 @@ struct Agent {
     project: String,
     agent: String,
     channels: Vec<String>,
+    token_hash: Vec<u8>,
 }
 impl Agent {
     fn scope(&self, project: &str) -> Result<()> {
@@ -42,6 +47,7 @@ impl Agent {
         )
     }
 }
+#[derive(Debug)]
 struct Error(StatusCode);
 type Result<T> = std::result::Result<T, Error>;
 impl IntoResponse for Error {
@@ -76,11 +82,13 @@ fn digest(headers: &HeaderMap) -> Result<Vec<u8>> {
     Ok(Sha256::digest(token).to_vec())
 }
 async fn identify(app: &App, hash: &[u8]) -> Result<Agent> {
-    sqlx::query_as("SELECT project,agent,channels FROM agents WHERE token_hash=$1 AND NOT revoked")
-        .bind(hash)
-        .fetch_optional(&app.db)
-        .await?
-        .ok_or(Error(StatusCode::UNAUTHORIZED))
+    sqlx::query_as(
+        "SELECT project,agent,channels,token_hash FROM agents WHERE token_hash=$1 AND NOT revoked",
+    )
+    .bind(hash)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or(Error(StatusCode::UNAUTHORIZED))
 }
 async fn auth(State(app): State<App>, mut req: Request, next: Next) -> Result<Response> {
     ensure(!req.headers().contains_key("origin"), StatusCode::FORBIDDEN)?;
@@ -121,6 +129,7 @@ async fn roster(app: &App, a: &Agent, q: Scope) -> Result<Value> {
 pub fn routes(app: &App) -> Router<App> {
     Router::new().route("/v1/agents/join",post(|State(s):State<App>,Extension(a):Extension<Agent>,Json(j):Json<Join>| async move{join(&s,&a,j).await.map(Json)}))
         .route("/v1/agents",get(|State(s):State<App>,Extension(a):Extension<Agent>,Query(q):Query<Scope>| async move{roster(&s,&a,q).await.map(Json)}))
+        .merge(events::routes())
         .layer(DefaultBodyLimit::max(80*1024))
         .layer(middleware::from_fn_with_state(app.clone(),auth))
 }
