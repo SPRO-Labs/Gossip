@@ -40,6 +40,11 @@ async fn main() -> Result<(), Error> {
                 println!("{code}")
             }
         }
+        "unavailable" => {
+            if let Err(Error::Status(code)) = client.remember("single attempt", "note", &[]).await {
+                println!("{code}")
+            }
+        }
         "retry" => println!("{}", send().await?),
         _ => return Err(Error::Configuration),
     }

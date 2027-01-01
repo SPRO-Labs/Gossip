@@ -22,9 +22,12 @@ elif mode == "listen":
     for _ in range(2):
         print(json.dumps(next(stream)), flush=True)
     stream.close()
-elif mode == "deny":
+elif mode in ("deny", "unavailable"):
     try:
-        client.replay("project")
+        if mode == "unavailable":
+            client.remember("single attempt")
+        else:
+            client.replay("project")
     except GossipError as error:
         print(error.status)
 elif mode == "retry":

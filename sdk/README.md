@@ -5,8 +5,9 @@ uv, Node.js 22+ and npm. The script builds all three clients and runs
 [the interoperability demo](../tests/clients.py). Each agent joins, retries a
 keyed send and writes a memory. After a forced service restart each reads
 all three agents' data, checks a cross-tenant denial, resumes a cursor and
-receives a live event. Loopback fixtures test transient HTTP errors and
-duplicate WebSocket frames. Only synthetic credentials are used.
+receives a live event. Loopback fixtures test transient HTTP errors,
+duplicate WebSocket frames, redirect rejection and single-attempt memory
+writes during outages. Only synthetic credentials are used.
 
 Use a trusted HTTPS origin or loopback HTTP. The clients send a bearer header
 and disable redirects. Pass a token and stable, unique operation key from

@@ -71,6 +71,12 @@ def faults():
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            attempts.append(self.path)
+            self.send_response(307)
+            self.send_header("Location", "/must-not-follow")
+            self.end_headers()
+
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
             attempts.append(payload)
@@ -121,6 +127,14 @@ def faults():
                 )
                 assert [e["seq"] for e in events] == [9, 10]
                 print(name, "retry and duplicate suppression passed")
+                origin = f"http://127.0.0.1:{http.server_port}"
+                attempts = []
+                assert run(name, "deny", origin=origin) == [307]
+                assert len(attempts) == 1
+                attempts = []
+                assert run(name, "unavailable", origin=origin) == [503]
+                assert len(attempts) == 1
+                print(name, "redirect rejection and single-attempt memory write passed")
         finally:
             http.shutdown()
 

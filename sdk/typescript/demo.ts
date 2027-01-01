@@ -20,9 +20,10 @@ if (mode === "write") {
     console.log(JSON.stringify(event));
     if (++count === 2) break;
   }
-} else if (mode === "deny") {
+} else if (mode === "deny" || mode === "unavailable") {
   try {
-    await client.replay("project");
+    if (mode === "unavailable") await client.remember("single attempt");
+    else await client.replay("project");
   } catch (error) {
     if (!(error instanceof GossipError)) throw error;
     console.log(error.status);
