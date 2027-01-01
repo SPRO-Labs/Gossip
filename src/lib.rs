@@ -1,4 +1,6 @@
 mod events;
+mod memory;
+pub mod vector;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -17,6 +19,7 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct App {
     pub db: PgPool,
+    pub vector: Option<Arc<vector::Connector>>,
     hub: Arc<events::Hub>,
     pub stop: watch::Sender<bool>,
 }
@@ -24,6 +27,7 @@ impl App {
     pub fn new(db: PgPool) -> Self {
         Self {
             db,
+            vector: None,
             hub: Arc::default(),
             stop: watch::channel(false).0,
         }
@@ -130,6 +134,7 @@ pub fn routes(app: &App) -> Router<App> {
     Router::new().route("/v1/agents/join",post(|State(s):State<App>,Extension(a):Extension<Agent>,Json(j):Json<Join>| async move{join(&s,&a,j).await.map(Json)}))
         .route("/v1/agents",get(|State(s):State<App>,Extension(a):Extension<Agent>,Query(q):Query<Scope>| async move{roster(&s,&a,q).await.map(Json)}))
         .merge(events::routes())
+        .merge(memory::routes())
         .layer(DefaultBodyLimit::max(80*1024))
         .layer(middleware::from_fn_with_state(app.clone(),auth))
 }

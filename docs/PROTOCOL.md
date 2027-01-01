@@ -49,3 +49,26 @@ project broadcast ring for transient traffic and a two-second send timeout.
 Live wakeups are coalesced hints and a periodic rescan covers missed hints.
 HTTP history supports one optional channel, after and limit (1–200).
 Nonzero cursors must name a visible event in the requested scope.
+
+POST /v1/memories takes project, kind, text, optional refs and ttl_seconds
+(1–31536000). Read /v1/memories/{id}, or search /v1/memories with project
+and optional q, ref (exact HTTPS URL) and limit (1–50). Only the author
+can PATCH with project and either expire=true or superseded_by naming a
+newer active memory. Use the project grant. References are data only.
+
+Embeddings are disabled by default. To opt in set GOSSIP_EMBED_URL to the
+full loopback endpoint, GOSSIP_MODEL to a versioned model identifier and
+GOSSIP_DIM to 1–4096. It accepts OpenAI-compatible embeddings requests
+(input, model, dimensions) and returns one data[].embedding. No redirects,
+environment proxies or credentials. External HTTPS requires a separate
+GOSSIP_EMBED_EXTERNAL=yes. This sends active memory text and search terms
+from **all hosted projects** to that operator-selected service. Use only
+with explicit data-owner authorization. Do not share an instance across
+incompatible policies.
+
+One worker fetches a single eligible row per step. The row itself stores
+retry state so a backlog does not allocate another queue. Invalid or failed
+predictions back off from 1 to 256 seconds. Changing model or dimensions
+automatically reindexes active rows. Older vectors are excluded immediately.
+Search permits two concurrent query embeddings with a 400 ms deadline,
+then falls back to lexical results. Messaging never waits on inference.
