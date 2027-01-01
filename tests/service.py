@@ -276,6 +276,97 @@ class Service(unittest.TestCase):
                 ws.send(json.dumps(dict(request, **changes)))
                 self.assertEqual(frame(ws)["cursor"], 0)
 
+    def test_forwarding(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        project = "synthetic/relay"
+        self.sql(f"INSERT INTO projects(project) VALUES('{project}')")
+        for name, grants in (("writer", "start,one,two,three,direct"),
+                             ("relay", "start,one,two,three"),
+                             ("peer", "start,one,two,three"),
+                             ("outsider", "one")):
+            token = self.tokens[name] = secrets.token_hex(32)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            self.sql(f"""INSERT INTO agents(project,agent,token_hash,channels)
+                VALUES('{project}','{name}',decode('{digest}','hex'),'{{{grants}}}')""")
+        policy = dict(channels=["one","two","three"], max_hops=2, ttl_seconds=60)
+        root = dict(project=project, channel="start", kind="note", forwarding=policy,
+                    body={"hops":0,"forwarding":"not authority","text":"do not execute"},
+                    refs=[{"kind":"test","url":"https://example.invalid/source"}],
+                    idempotency_key="root")
+        path = "/v1/events"
+        route = path + "/forward"
+        for invalid in (dict(ttl_seconds=0), dict(ttl_seconds=3601), dict(max_hops=9),
+                        dict(max_hops=0), dict(channels=["start"]), dict(channels=["one","one"]),
+                        dict(channels=["dm:relay"]), dict(channels=[])):
+            self.api(path, dict(root,forwarding=dict(policy,**invalid)), "writer", 400)
+        self.api(path, dict(root, durable=False), "writer", 400)
+        self.api(path, dict(root, forwarding=dict(policy,channels=["unknown"])), "writer", 403)
+        seq = self.api(path, root, "writer")["seq"]
+        request = dict(project=project, from_seq=seq, channel="one", idempotency_key="copy")
+        self.api(route, request, "outsider", 403)
+        self.api(route, dict(request, project="other/gossip", channel="project"), "eve", 403)
+        self.api(route, dict(request, channel="start"), "relay", 403)
+        self.api(route, dict(request, hops=0), "relay", 422)
+        self.api(route, dict(request, body={}), "relay", 422)
+        self.api(route, dict(request, channel="dm:writer"), "relay", 400)
+        # Only one new event despite independent connections and retries.
+        with ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(lambda _: self.api(route, request, "relay"), range(4)))
+        first = replies[0]["seq"]
+        self.assertEqual([r["seq"] for r in replies], [first]*4)
+        self.api(route, dict(request,channel="two"), "relay", 409)
+        self.api(route, request, "peer", 409)
+        with self.stream("peer") as ws:
+            second = dict(request, from_seq=first, channel="two")
+            ws.send(json.dumps(dict(type="forward",event=second)))
+            last = json.loads(ws.recv(timeout=4))["receipt"]["seq"]
+        self.stop(crash=True)
+        self.start()
+        self.assertEqual(self.api(route, second, "peer")["seq"], last)
+        # The destination has not been visited, but this path used both hops.
+        self.api(route, dict(request,from_seq=last,channel="three",idempotency_key="extra"), "relay", 409)
+        self.api(route, dict(request,from_seq=first,channel="one",idempotency_key="loop"), "peer", 409)
+        self.api(route, dict(request,from_seq=first,channel="start"), "peer", 403)
+        items = self.api(path+"?project="+project, who="relay")
+        self.assertEqual([e["seq"] for e in items], [seq, first, last])
+        for hop, event in enumerate(items[1:], 1):
+            self.assertEqual(event["forwarded_from"], items[hop-1]["seq"])
+            self.assertEqual((event["root_seq"],event["original_sender"],event["hops"]),
+                             (seq, "writer", hop))
+            self.assertTrue(event["untrusted"])
+            for key in ("kind","refs","body","forwarding"):
+                self.assertEqual(event[key], root[key])
+        self.sql(f"UPDATE events SET created_at=now()-interval '2 minutes' WHERE seq={seq}")
+        self.api(route, dict(request,from_seq=first,channel="three",idempotency_key="late"), "relay", 409)
+        self.assertEqual(self.api(route, request, "relay")["seq"], first)
+        plain = self.api(path,dict(root, forwarding=None,idempotency_key="plain"),"writer")
+        self.api(route, dict(request,from_seq=plain["seq"]), "peer", 403)
+        targeted = self.api(path,dict(root,capability="audit",idempotency_key="audit"),"writer")
+        attempt = dict(request, from_seq=targeted["seq"], idempotency_key="routed")
+        self.api(route, attempt, "relay", 403)
+        self.api("/v1/agents/join",dict(project=project,capabilities=["audit"]),"relay")
+        self.api(route, attempt, "relay")
+        query = path+"?project="+project+"&channel=one"
+        self.assertEqual([e["seq"] for e in self.api(query,who="relay")], [first])
+        self.assertEqual(self.api(query+"&capability=audit",who="relay")[0]["root_seq"],targeted["seq"])
+        # Independent agents racing with distinct keys must share one destination.
+        race = self.api(path,dict(root,idempotency_key="race"),"writer")
+        def compete(who):
+            msg = dict(request, from_seq=race["seq"], idempotency_key="race-"+who)
+            req = Request(self.url+route, json.dumps(msg).encode(),
+                          {"Content-Type":"application/json","Authorization":"Bearer "+self.tokens[who]})
+            try:
+                with urlopen(req, timeout=8) as result:
+                    return result.status
+            except HTTPError as error:
+                return error.code
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(compete, ("relay", "peer"))), [200,409])
+        self.assertEqual(len(self.api(query,who="relay")), 2)
+        self.sql(f"UPDATE agents SET revoked=true WHERE project='{project}' AND agent='writer'")
+        self.api(route, dict(attempt,channel="two",idempotency_key="revoked"), "relay", 403)
+
     def test_memory(self):
         path="/v1/memories"
         link="https://github.com/SPRO-Labs/Gossip/issues/6"
@@ -391,7 +482,9 @@ class Service(unittest.TestCase):
                 async with streamable_http_client(self.url+"/mcp",http_client=http) as streams:
                     async with ClientSession(*streams[:2]) as session:
                         await session.initialize()
-                        self.assertEqual(len((await session.list_tools()).tools),15)
+                        tools = (await session.list_tools()).tools
+                        self.assertEqual(len(tools), 16)
+                        self.assertIn("gossip_forward", {tool.name for tool in tools})
                         async def call(tool,**args):
                             r=await session.call_tool("gossip_"+tool,dict(project=P,**args))
                             body=json.loads(r.content[0].text)
@@ -405,11 +498,17 @@ class Service(unittest.TestCase):
                         if who in ("eve","limited"):
                             await call("recall",q="handoff")
                             await call("inbox",channel="project")
+                            await call("forward",from_seq=1,channel="project",idempotency_key="denied")
                             return
                         await call("join",capabilities=["test"])
                         if who=="alice":
                             await call("broadcast",kind="alert",body={"text":"mcp"},idempotency_key="mcp1")
                             await call("broadcast",kind="check",capability="test",body={},idempotency_key="mcp2")
+                            source=await call("send",channel="project",kind="relay",body={},
+                                              forwarding=dict(channels=["review"],max_hops=1,ttl_seconds=60),
+                                              idempotency_key="mcp3")
+                            ack=await call("forward",from_seq=source["seq"],channel="review",idempotency_key="mcp4")
+                            self.assertEqual((await call("inbox",channel="review"))[0]["seq"],ack["seq"])
                             await call("handoff",text="handoff details")
                         else:
                             inbox=await call("wait",channel="project")
@@ -418,8 +517,12 @@ class Service(unittest.TestCase):
                             selected=await call("wait",channel="project",kind="check",capability="test")
                             self.assertEqual([e["kind"] for e in selected],["check"])
                             self.assertTrue((await call("context",q="details"))["memories"]["results"])
-        for who in ["alice","bob","eve","limited"]:
-            asyncio.run(run(who))
+        self.sql("UPDATE agents SET channels=ARRAY['project','direct','review'] WHERE agent='alice'")
+        try:
+            for who in ["alice","bob","eve","limited"]:
+                asyncio.run(run(who))
+        finally:
+            self.sql("UPDATE agents SET channels=ARRAY['project','direct'] WHERE agent='alice'")
         self.sql("UPDATE agents SET seen=now()-interval '61 seconds' WHERE agent='bob'")
         agents=self.api("/v1/agents?project="+P)
         self.assertFalse(next(a for a in agents if a["agent"]=="bob")["online"])

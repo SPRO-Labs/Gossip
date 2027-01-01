@@ -18,6 +18,7 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/v1/events", get(history).post(send))
         .route("/v1/stream", get(upgrade))
+        .route("/v1/events/forward", post(forward_http))
 }
 
 // Durable notifications are hints. Every catch-up reads the ordered log.
@@ -158,6 +159,7 @@ pub(super) struct Publish {
     kind: String,
     capability: Option<String>,
     body: Value,
+    forwarding: Option<Forwarding>,
     #[serde(default)]
     refs: Vec<Ref>,
     #[serde(default = "yes")]
@@ -165,6 +167,110 @@ pub(super) struct Publish {
     #[serde(default)]
     idempotency_key: Option<String>,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Forwarding {
+    channels: Vec<String>,
+    max_hops: u8,
+    ttl_seconds: u32,
+}
+
+impl Forwarding {
+    fn validate(&self, a: &Agent, source: &str) -> Result<()> {
+        check(
+            name(source)
+                && (1..=8).contains(&self.channels.len())
+                && (1..=8).contains(&self.max_hops)
+                && (1..=3600).contains(&self.ttl_seconds),
+        )?;
+        for (i, channel) in self.channels.iter().enumerate() {
+            check(
+                name(channel)
+                    && channel != "direct"
+                    && channel != source
+                    && !self.channels[..i].contains(channel),
+            )?;
+            a.grant(channel)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Forward {
+    project: String,
+    channel: String,
+    from_seq: i64,
+    idempotency_key: String,
+}
+
+async fn forward_http(
+    State(app): State<App>,
+    Extension(a): Extension<Agent>,
+    Json(input): Json<Forward>,
+) -> Result<Json<Value>> {
+    forward(&app, &a, input).await.map(Json)
+}
+
+pub(super) async fn forward(app: &App, a: &Agent, f: Forward) -> Result<Value> {
+    a.scope(&f.project)?;
+    check(f.from_seq > 0 && name(&f.channel) && f.channel != "direct")?;
+    a.grant(&f.channel)?;
+    store(
+        app,
+        a,
+        &f.channel,
+        &f.idempotency_key,
+        Content::Forward(f.from_seq),
+        std::time::Instant::now(),
+    )
+    .await
+}
+
+enum Content {
+    Original(Value),
+    Forward(i64),
+}
+
+// Resolve only server-stored routing fields. No body, identity or proposed
+// hop count supplied by a forwarding client can replace the original.
+async fn forwarded(
+    db: &mut sqlx::PgConnection,
+    a: &Agent,
+    channel: &str,
+    from: i64,
+) -> Result<(Value, bool)> {
+    sqlx::query_as(
+        "SELECT root.payload || jsonb_build_object(
+             'root_seq',root.seq,'original_sender',root.sender,'forwarded_from',parent.seq,
+             'hops',coalesce((parent.payload->>'hops')::int,0)+1),
+             coalesce((parent.payload->>'hops')::int,0) < (root.payload#>>'{forwarding,max_hops}')::int
+             AND clock_timestamp() < root.created_at
+                + (root.payload#>>'{forwarding,ttl_seconds}')::int * interval '1 second'
+         FROM events parent
+         JOIN events root ON root.project=parent.project
+            AND root.seq=coalesce((parent.payload->>'root_seq')::bigint,parent.seq)
+         JOIN agents author ON author.project=root.project AND author.agent=root.sender
+         JOIN agents relay ON relay.project=parent.project AND relay.agent=$3
+         WHERE parent.project=$1 AND parent.seq=$2 AND relay.token_hash=$4
+            AND NOT relay.revoked AND NOT author.revoked
+            AND parent.channel=ANY(relay.channels) AND $5=ANY(relay.channels)
+            AND root.channel=ANY(author.channels) AND $5=ANY(author.channels)
+            AND (root.payload#>'{forwarding,channels}') ? $5
+            AND (NOT (root.payload ? 'capability')
+                 OR root.payload->>'capability'=ANY(relay.capabilities))",
+    )
+    .bind(&a.project)
+    .bind(from)
+    .bind(&a.agent)
+    .bind(&a.token_hash)
+    .bind(channel)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error(StatusCode::FORBIDDEN))
+}
+
 fn yes() -> bool {
     true
 }
@@ -225,8 +331,13 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
         check(name(&capability))?;
         payload["capability"] = json!(capability);
     }
-    let feed = app.hub.feed(&a.project);
+    if let Some(policy) = p.forwarding {
+        check(p.durable)?;
+        policy.validate(a, &p.channel)?;
+        payload["forwarding"] = json!(policy);
+    }
     if !p.durable {
+        let feed = app.hub.feed(&a.project);
         check(p.idempotency_key.is_none())?;
         let mut event = payload;
         event["v"] = json!(1);
@@ -238,6 +349,17 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
         return Ok(json!({"durable":false}));
     }
     let key = p.idempotency_key.ok_or(Error(StatusCode::BAD_REQUEST))?;
+    store(app, a, &p.channel, &key, Content::Original(payload), start).await
+}
+
+async fn store(
+    app: &App,
+    a: &Agent,
+    channel: &str,
+    key: &str,
+    content: Content,
+    start: std::time::Instant,
+) -> Result<Value> {
     check((1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()))?;
     let mut tx = app.db.begin().await?;
     // Sequence allocation alone doesn't imply commit order. Lock before allocating.
@@ -245,8 +367,27 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
         .bind(&a.project)
         .fetch_one(&mut *tx)
         .await?;
-    let seq=sqlx::query_scalar::<_,i64>("INSERT INTO events(project,sender,channel,idem,payload) VALUES($1,$2,$3,$4,$5) ON CONFLICT(project,sender,idem) DO NOTHING RETURNING seq")
-        .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(&key).bind(&payload).fetch_optional(&mut *tx).await?;
+    let (payload, may_insert) = match content {
+        Content::Original(payload) => (payload, true),
+        Content::Forward(from) => forwarded(&mut tx, a, channel, from).await?,
+    };
+    // An expired retry can still recover its committed receipt. It cannot
+    // create another copy or extend the root's deadline.
+    let seq = if may_insert {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO events(project,sender,channel,idem,payload) VALUES($1,$2,$3,$4,$5)
+             ON CONFLICT DO NOTHING RETURNING seq",
+        )
+        .bind(&a.project)
+        .bind(&a.agent)
+        .bind(channel)
+        .bind(key)
+        .bind(&payload)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     let id = if let Some(seq) = seq {
         sqlx::query("UPDATE projects SET head=$2 WHERE project=$1")
             .bind(&a.project)
@@ -256,11 +397,13 @@ pub(super) async fn publish(app: &App, a: &Agent, p: Publish) -> Result<Value> {
         seq
     } else {
         sqlx::query_scalar("SELECT seq FROM events WHERE project=$1 AND sender=$2 AND channel=$3 AND idem=$4 AND payload=$5")
-            .bind(&a.project).bind(&a.agent).bind(&p.channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
+            .bind(&a.project).bind(&a.agent).bind(channel).bind(key).bind(payload).fetch_optional(&mut *tx).await?.ok_or(Error(StatusCode::CONFLICT))?
     };
     tx.commit().await?;
     app.limits.commit(start, seq.is_some());
-    feed.changes.send_replace(());
+    if seq.is_some() {
+        app.hub.feed(&a.project).changes.send_replace(());
+    }
     Ok(json!({"durable":true,"seq":id,"id":id.to_string()}))
 }
 
@@ -488,6 +631,9 @@ enum Frame {
     Publish {
         event: Publish,
     },
+    Forward {
+        event: Forward,
+    },
     Ack {
         seq: i64,
     },
@@ -548,6 +694,10 @@ async fn session(app: &App, a: &Agent, ws: &mut WebSocket) -> Result<()> {
                     }
                     Frame::Publish{event}=>{
                         let receipt=publish(app,a,event).await?;
+                        write(ws,json!({"type":"published","receipt":receipt})).await?;
+                    }
+                    Frame::Forward{event}=>{
+                        let receipt=forward(app,a,event).await?;
                         write(ws,json!({"type":"published","receipt":receipt})).await?;
                     }
                     Frame::Ack{seq}=>{
