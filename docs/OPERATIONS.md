@@ -107,3 +107,11 @@ Back up first and allow time for an exclusive table lock. Stop older binaries
 before migrating. They cannot upsert the new key and their unfiltered reads
 would include targeted traffic. Restore the matching backup with the prior
 binary if rollback is required.
+
+## Forwarding upgrade
+
+Migration 0007 builds a partial unique index over forwarded events.
+Allow for a scan of the events table and a write lock during startup.
+Forwarding requires explicit opt-in on new durable events. Existing rows
+remain replayable and cannot be forwarded through the new operation.
+Forwarding TTL only limits new copies. Use event retention for deletion.

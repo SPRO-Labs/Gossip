@@ -277,6 +277,7 @@ class Bench(Service):
         if args.extras:
             self.direct(event)
             self.slow_reader(seen[-1])
+            self.forwarding(event)
             self.restore()
         self.ann()
         if args.extras:
@@ -384,6 +385,25 @@ class Bench(Service):
                     > before["lagged"] + before["ws_send_failures"]
                 )
                 stats("stalled_reader_publish", times, peak_sampled_slots=peak, **after)
+
+    def forwarding(self, event):
+        self.sql(f"""UPDATE agents SET channels=array_append(channels,'review')
+            WHERE project='{P}' AND agent IN ('alice','bob')""")
+        times, copies = [], []
+        policy = dict(channels=["review"], max_hops=1, ttl_seconds=60)
+        for i in range(min(100, args.samples)):
+            start = now()
+            root = self.api("/v1/events", dict(event, forwarding=policy, idempotency_key=f"root-{i}"))
+            msg = dict(project=P, channel="review", from_seq=root["seq"], idempotency_key=f"copy-{i}")
+            t = now()
+            ack = self.api("/v1/events/forward", msg, "bob")
+            times.append(1000 * (now() - t))
+            copies.append((root["seq"], ack["seq"]))
+            time.sleep(max(0, 1 / 18 - (now() - start)))
+        rows = self.api(f"/v1/events?project={P}&channel=review&limit=100")
+        assert [(r["root_seq"], r["seq"]) for r in rows] == copies
+        assert all(r["body"] == event["body"] and r["hops"] == 1 for r in rows)
+        stats("forward_http_ack", times, **self.usage())
 
     def restore(self):
         from pathlib import Path

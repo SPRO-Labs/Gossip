@@ -181,3 +181,22 @@ Service RSS was 24,080 KiB and CPU was 32.2% at sampling. The profile counted
 3.078/4.852/7.852 ms at 250.0 ACKs/s and recovered 250/250 IDs on restart.
 This short test halves the intended audience per message. It cannot establish
 full broadcast performance, sustained durable latency or LAN throughput.
+
+### Forwarding, 2027-01-01
+
+Run `scripts/bench --clients 10 --bytes 16384 --samples 30 --rows 10000 --extras`.
+For service revision `9fdbe1d` on the loopback setup above, the harness
+created 30 distinct durable roots. A second agent forwarded each to a
+permitted channel, with one hop allowed and a 60-second deadline. HTTP
+forward ACK p50/p95/p99 was 8.178/12.393/13.824 ms, excluding the original
+publish. All 30 copies replayed with the expected root, sequence, body and
+hop count. RSS was 13,328 KiB and sampled CPU was 3.6%. The cumulative
+socket failure came from the preceding stalled-reader test. No forwarding
+request failed. The run was paced at up to 18 pairs/s and p99 is the maximum.
+
+The 100-client filtered profile above on this revision delivered 12,500
+frames at 278.2 publishes/s with p99 of 5.983 ms. Its separate durable
+phase measured 5.517 ms ACK p99 at 249.6 ACKs/s and recovered 250/250 IDs
+after a forced restart. The same commands on the preceding revision
+`c51c77b` gave 26.766 ms filtered p99 and 26.091 ms durable p99. The
+variation between short runs prevents a causal speedup claim.
