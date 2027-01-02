@@ -152,3 +152,35 @@ retains project, old ID, author and replacement ID without content, references
 or embeddings. It becomes unreadable through the API when the replacement
 retires and is deleted when that replacement is pruned. Include this table
 in backups and verify a known replacement after restore.
+
+### Private LAN installation
+
+The Linux LAN Compose deployment uses a separate project and database volume.
+PostgreSQL has no TCP listener and uses SCRAM over a shared Unix socket.
+Gossip listens on CT loopback ports 8187 for agents and 8188 for the opt-in
+portal. The separate TLS process binds port 8448 on the chosen private IP
+and forwards the agent API and health routes from the approved LAN subnet.
+
+Use a verified Gossip image and digest-pinned pgvector and Caddy images.
+Create separate random hexadecimal database passwords in a mode-0600
+Compose environment file. Create `deploy/admin-bootstrap` for owner setup
+and `deploy/tls-data` writable by UID 65532. Start this configuration with
+its own Compose project name, using `deploy/lan.compose.yaml`. Leave agent
+embedding network access disabled unless the operator configures it.
+Trust the private Caddy CA on agent clients through an authenticated local
+transfer. Use certificate verification for all LAN requests.
+
+For first admin setup, connect with an existing authenticated SSH account
+and locally forward port 8188 to CT loopback port 8188. The operator creates
+an owner-only password or proof file readable by UID 65532 in
+`deploy/admin-bootstrap`. Set its container path in `deploy/admin.env`
+using the variable documented in the README. Set `GOSSIP_ADMIN=yes` in
+the Compose environment and recreate only the Gossip application service.
+Open `http://127.0.0.1:8188/admin` through the tunnel. Keep forwarding
+limited to the TLS agent endpoint when configuring an external proxy.
+
+Back up the Gossip PostgreSQL database separately from other applications.
+Retain both the deployed release revision and the TLS CA data. Stop only
+the named Gossip Compose project to roll back a fresh installation, keeping
+its data and certificate directories intact. Verify the preexisting service
+health before and after deployment.

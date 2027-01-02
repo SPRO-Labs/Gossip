@@ -1,4 +1,8 @@
 //! Operator-only routes with a separate session and credential domain.
+mod lifecycle;
+mod operations;
+pub use operations::{Settings, load as load_settings};
+
 use super::*;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{extract::ConnectInfo, http::header, response::Html};
@@ -36,6 +40,8 @@ fn forbidden() -> AdminError {
 struct Portal {
     db: PgPool,
     address: SocketAddr,
+    app: App,
+    settings: Settings,
     attempts: Arc<Mutex<Vec<Instant>>>,
     hashing: Arc<Semaphore>,
     requests: Arc<Semaphore>,
@@ -118,10 +124,15 @@ pub async fn recover(db: &PgPool) -> std::result::Result<(), &'static str> {
     tx.commit().await.map_err(|_| "admin recovery commit")
 }
 
-pub async fn routes(db: PgPool, address: SocketAddr) -> std::result::Result<Router, &'static str> {
+pub async fn routes(
+    app: App,
+    address: SocketAddr,
+    settings: Settings,
+) -> std::result::Result<Router, &'static str> {
     if !address.ip().is_loopback() {
         return Err("admin requires a loopback listener");
     }
+    let db = app.db.clone();
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM admin_account)")
         .fetch_one(&db)
         .await
@@ -160,12 +171,15 @@ pub async fn routes(db: PgPool, address: SocketAddr) -> std::result::Result<Rout
         .await
         .map_err(|_| "admin setup")?;
     }
+    let request_limit = (db.options().get_max_connections() as usize / 2).clamp(1, 4);
     let portal = Portal {
         db,
         address,
+        app,
+        settings,
         attempts: Arc::default(),
         hashing: Arc::new(Semaphore::new(1)),
-        requests: Arc::new(Semaphore::new(16)),
+        requests: Arc::new(Semaphore::new(request_limit)),
     };
     Ok(Router::new()
         .route("/admin", get(|| async { Html(include_str!("index.html")) }))
@@ -191,6 +205,8 @@ pub async fn routes(db: PgPool, address: SocketAddr) -> std::result::Result<Rout
         .route("/admin/api/session", get(session))
         .route("/admin/api/password", post(change))
         .route("/admin/api/logout", post(logout))
+        .merge(lifecycle::routes())
+        .merge(operations::routes())
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(portal.clone(), direct))
         .with_state(portal))
@@ -225,6 +241,10 @@ async fn direct(State(portal): State<Portal>, req: Request, next: Next) -> Admin
     let mut response = tokio::time::timeout(Duration::from_secs(12), next.run(req))
         .await
         .map_err(|_| AdminError(StatusCode::REQUEST_TIMEOUT))?;
+    // Strip extractor details that could include submitted values.
+    if response.status().is_client_error() {
+        response = AdminError(response.status()).into_response();
+    }
     let headers = response.headers_mut();
     for (key, value) in [
         ("cache-control", "no-store"),
@@ -421,6 +441,9 @@ async fn change(
 
 async fn logout(State(portal): State<Portal>, headers: HeaderMap) -> AdminResult<Response> {
     let mut tx = portal.db.begin().await?;
+    sqlx::query("SELECT id FROM admin_account FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
     let sid = authorize(&mut *tx, &headers).await?;
     sqlx::query("DELETE FROM admin_sessions WHERE digest=$1")
         .bind(sid)

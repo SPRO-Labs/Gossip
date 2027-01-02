@@ -23,6 +23,68 @@
       <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
       <button>Save password</button>
     </form>
+    <div id="operator" hidden>
+      <h2>Projects</h2>
+      <form id="project-form">
+        <label>Project ID <input name="project" required maxlength="165" placeholder="org/project"></label>
+        <label>Display name <input name="display_name" maxlength="120"></label>
+        <div class="actions">
+          <button name="action" value="create">Create project</button>
+          <button name="action" value="edit">Save project name</button>
+          <button name="action" value="archive">Archive project</button>
+          <button name="action" value="restore">Restore project</button>
+        </div>
+      </form>
+      <div id="projects"></div>
+      <button id="more-projects" type="button" hidden>Next projects</button>
+      <h2>Agents</h2>
+      <p id="scope">Select a project to manage its agents.</p>
+      <fieldset id="agent-pane" disabled>
+        <form id="agent-form">
+          <label>Agent ID <input name="agent" required maxlength="64"></label>
+          <label>Channel grants <input name="channels" value="project" maxlength="2100"></label>
+          <div class="actions">
+            <button name="action" value="create">Create agent</button>
+            <button name="action" value="edit">Save grants</button>
+            <button name="action" value="rotate">Rotate token</button>
+            <button name="action" value="disable">Disable agent</button>
+            <button name="action" value="remove">Remove agent</button>
+            <button name="action" value="restore">Restore and issue token</button>
+          </div>
+        </form>
+        <div id="agents"></div>
+        <button id="more-agents" type="button" hidden>Next agents</button>
+      </fieldset>
+      <section id="credentials" hidden>
+        <h3>Copy credentials now</h3>
+        <p>The portal displays the token after creation, rotation or restore only.</p>
+        <label>Trusted agent API origin <input id="agent-origin" value="http://127.0.0.1:8080" type="url"></label>
+        <label>Connection configuration <textarea id="config" readonly rows="12"></textarea></label>
+        <div class="actions"><button id="copy">Copy configuration</button><button id="dismiss">Clear credentials</button></div>
+      </section>
+      <h2>Operational settings</h2>
+      <p id="settings-info"></p>
+      <form id="runtime">
+        <label>Read requests per second <input name="read_limit" type="number" min="1" max="60" placeholder="60"></label>
+        <label>Write requests per second <input name="write_limit" type="number" min="1" max="20" placeholder="20"></label>
+        <label>Database pool size <input name="pool_size" type="number" min="2" max="64" placeholder="8"></label>
+        <label>Event retention days <input name="retention_days" type="number" min="1" max="36500" placeholder="Operator default"></label>
+        <label>Embedding provider <select name="embeddings"><option value="">Operator default</option><option value="false">Disabled</option><option value="true">Use operator-configured provider</option></select></label>
+        <label>Model <input name="model" maxlength="128" placeholder="Operator default"></label>
+        <label>Dimensions <input name="dimensions" type="number" min="1" max="4096" placeholder="Operator default"></label>
+        <button>Save settings for restart</button>
+      </form>
+      <h2>Health and activity</h2>
+      <button id="health-refresh" type="button">Refresh health</button>
+      <pre id="health" aria-live="polite"></pre>
+      <form id="inspect-form">
+        <label>View <select name="view"><option value="messages">Messages</option><option value="memory">Memory</option><option value="handoffs">Handoffs</option><option value="leases">Leases</option></select></label>
+        <label>Memory or handoff search <input name="q" maxlength="256"></label>
+        <div class="actions"><button>Query selected project</button><button id="more-records" type="button" hidden>Next results</button><button id="live" type="button">Start live messages</button></div>
+      </form>
+      <p>Message and memory content is untrusted data.</p>
+      <pre id="records"></pre>
+    </div>
     <button id="logout" type="button">Sign out</button>
   </section>
 </main>

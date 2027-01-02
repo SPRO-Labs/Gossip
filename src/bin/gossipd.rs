@@ -44,11 +44,8 @@ async fn serve() -> Result<(), &'static str> {
         .ok()
         .filter(|n| (2..=64).contains(n))
         .ok_or("pool size")?;
-    let db=PgPoolOptions::new().max_connections(size).acquire_timeout(Duration::from_secs(3))
-        .after_connect(|conn,_|Box::pin(async move{
-            sqlx::query("SELECT set_config('statement_timeout','4s',false),set_config('idle_in_transaction_session_timeout','5s',false),set_config('synchronous_commit','on',false),set_config('timezone','UTC',false)").execute(conn).await?;
-            Ok(())
-        })).connect(&env::var("DATABASE_URL").map_err(|_|"DATABASE_URL")?).await.map_err(|_|"database connection")?;
+    let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL")?;
+    let mut db = connect(size, &url).await?;
     Migrator {
         migrations: include!(concat!(env!("OUT_DIR"), "/embedded.rs")).into(),
         ..Migrator::DEFAULT
@@ -59,8 +56,13 @@ async fn serve() -> Result<(), &'static str> {
     if recover {
         return gossip::admin::recover(&db).await;
     }
-    let mut app = App::new(db.clone());
-    app.vector = gossip::vector::Connector::config()?.map(std::sync::Arc::new);
+    let settings = gossip::admin::load_settings(&db).await?;
+    if let Some(pool) = settings.pool_size.filter(|n| *n != size) {
+        db.close().await;
+        db = connect(pool, &url).await?;
+    }
+    let mut app = App::configured(db.clone(), &settings);
+    app.vector = gossip::vector::Connector::config(&settings)?.map(std::sync::Arc::new);
     let worker = app.vector.clone().map(|worker| {
         let pool = db.clone();
         let stop = app.stop.subscribe();
@@ -69,15 +71,19 @@ async fn serve() -> Result<(), &'static str> {
     if ready(State(app.clone())).await != StatusCode::OK {
         return Err("database readiness");
     }
-    let days = env::var("GOSSIP_RETENTION_DAYS")
-        .ok()
-        .map(|v| {
-            v.parse()
-                .ok()
-                .filter(|n| (1..=36500).contains(n))
-                .ok_or("retention")
-        })
-        .transpose()?;
+    let days = if settings.retention_days.is_some() {
+        settings.retention_days
+    } else {
+        env::var("GOSSIP_RETENTION_DAYS")
+            .ok()
+            .map(|v| {
+                v.parse()
+                    .ok()
+                    .filter(|n| (1..=36500).contains(n))
+                    .ok_or("retention")
+            })
+            .transpose()?
+    };
     let maintenance = tokio::spawn(gossip::ops::maintain(app.clone(), days));
     let routes = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -96,7 +102,7 @@ async fn serve() -> Result<(), &'static str> {
         }
         let listener = TcpListener::bind(bind).await.map_err(|_| "admin listen")?;
         let admin_address = listener.local_addr().map_err(|_| "admin socket")?;
-        let router = gossip::admin::routes(db.clone(), admin_address).await?;
+        let router = gossip::admin::routes(app.clone(), admin_address, settings).await?;
         let mut stop = app.stop.subscribe();
         tracing::info!(%admin_address, "admin listening");
         Some(tokio::spawn(async move {
@@ -134,4 +140,12 @@ async fn serve() -> Result<(), &'static str> {
     maintenance.await.map_err(|_| "maintenance")?;
     db.close().await;
     Ok(())
+}
+
+async fn connect(size: u32, url: &str) -> Result<sqlx::PgPool, &'static str> {
+    PgPoolOptions::new().max_connections(size).acquire_timeout(Duration::from_secs(3))
+        .after_connect(|conn,_|Box::pin(async move{
+            sqlx::query("SELECT set_config('statement_timeout','4s',false),set_config('idle_in_transaction_session_timeout','5s',false),set_config('synchronous_commit','on',false),set_config('timezone','UTC',false)").execute(conn).await?;
+            Ok(())
+        })).connect(url).await.map_err(|_|"database connection")
 }

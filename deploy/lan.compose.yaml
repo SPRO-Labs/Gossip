@@ -1,0 +1,80 @@
+# Linux host networking keeps both Gossip listeners on the CT loopback.
+# The database shares a Unix socket with Gossip and has no network interface.
+services:
+  db:
+    image: ${GOSSIP_PGVECTOR_IMAGE:?set pinned pgvector image}
+    network_mode: none
+    environment:
+      POSTGRES_DB: gossip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      GOSSIP_DB_PASSWORD: ${GOSSIP_DB_PASSWORD:?required}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+    command: ["postgres", "-c", "listen_addresses=", "-c", "shared_buffers=64MB"]
+    volumes:
+      - data:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$GOSSIP_DB_PASSWORD psql -U gossip -d gossip -Atqc 'SELECT 1'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 1
+    mem_limit: 512m
+    pids_limit: 96
+    restart: unless-stopped
+
+  gossip:
+    image: ${GOSSIP_IMAGE:?set verified Gossip image}
+    network_mode: host
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GOSSIP_BIND: 127.0.0.1:8187
+      GOSSIP_ADMIN_BIND: 127.0.0.1:8188
+      GOSSIP_ADMIN: ${GOSSIP_ADMIN:-no}
+      DATABASE_URL: postgres://gossip:${GOSSIP_DB_PASSWORD:?required}@localhost/gossip?host=%2Fvar%2Frun%2Fpostgresql
+    env_file:
+      - path: ./admin.env
+        required: false
+    volumes:
+      - socket:/var/run/postgresql:ro
+      - ./admin-bootstrap:/run/gossip-admin:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8187; printf 'GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3; read -r status <&3; [[ $$status == HTTP/1.1\\ 200\\ * ]]"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 48
+    restart: unless-stopped
+
+  tls:
+    image: ${GOSSIP_CADDY_IMAGE:?set pinned Caddy image}
+    network_mode: host
+    depends_on:
+      gossip:
+        condition: service_healthy
+    environment:
+      GOSSIP_LAN_IP: ${GOSSIP_LAN_IP:?set specific private address}
+      GOSSIP_LAN_CIDR: ${GOSSIP_LAN_CIDR:?set approved private subnet}
+    user: "65532:65532"
+    volumes:
+      - ./gossip.Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./tls-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 48
+    restart: unless-stopped
+
+volumes:
+  data:
+  socket:

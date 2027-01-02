@@ -123,7 +123,12 @@ impl Connector {
             queries: Semaphore::new(2),
         }
     }
-    pub fn config() -> std::result::Result<Option<Self>, &'static str> {
+    pub fn config(
+        settings: &crate::admin::Settings,
+    ) -> std::result::Result<Option<Self>, &'static str> {
+        if settings.embeddings == Some(false) {
+            return Ok(None);
+        }
         let Ok(url) = env::var("GOSSIP_EMBED_URL") else {
             return Ok(None);
         };
@@ -138,13 +143,15 @@ impl Connector {
         {
             return Err("embedding destination");
         }
-        let model = env::var("GOSSIP_MODEL")
-            .ok()
+        let model = settings
+            .model
+            .clone()
+            .or_else(|| env::var("GOSSIP_MODEL").ok())
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or("embedding model")?;
-        let dimensions = env::var("GOSSIP_DIM")
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let dimensions = settings
+            .dimensions
+            .or_else(|| env::var("GOSSIP_DIM").ok().and_then(|s| s.parse().ok()))
             .filter(|n| (1..=4096).contains(n))
             .ok_or("dimensions")?;
         let client = reqwest::Client::builder()

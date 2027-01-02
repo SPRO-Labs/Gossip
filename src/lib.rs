@@ -30,11 +30,22 @@ pub struct App {
 }
 impl App {
     pub fn new(db: PgPool) -> Self {
+        Self::configured(db, &admin::Settings::default())
+    }
+
+    pub fn configured(db: PgPool, settings: &admin::Settings) -> Self {
+        let mut limits = ops::Limits::default();
+        if let Some(rate) = settings.read_limit {
+            limits.read_limit = rate;
+        }
+        if let Some(rate) = settings.write_limit {
+            limits.write_limit = rate;
+        }
         let hub = Arc::new(events::Hub::new(db.options().get_max_connections()));
         Self {
             db,
             vector: None,
-            limits: Arc::default(),
+            limits: Arc::new(limits),
             hub,
             stop: watch::channel(false).0,
         }

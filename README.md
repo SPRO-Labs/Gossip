@@ -107,3 +107,23 @@ To recover, stop Gossip and run `gossipd admin-recover` with the existing
 operator-owned 0600 password file. The command updates the administrator
 hash, invalidates all sessions, records recovery and exits. Restart Gossip
 normally. Sign in with the recovery password and change it in Settings.
+
+After password setup, select a project to manage its agents and inspect its
+messages, memories, handoffs and current leases. Change a project's display
+name without changing its canonical identifier. Archiving revokes the
+project's agents. Restoring a project leaves them disabled until an operator
+restores each agent with a fresh token. Removing an agent keeps its record
+for historical attribution. Token creation, rotation and restore each show
+the token once. Copy the MCP and SDK connection configuration before
+clearing it. Treat the copied configuration as a credential.
+
+Settings changes apply on restart. The portal can set conservative per-agent
+quotas, pool size, event retention, and the model and dimensions for the
+operator's configured embedding provider. Blank fields use the environment
+or compiled defaults. Database credentials, bind addresses and provider
+destinations stay in operator configuration. A lower retention value can
+prune history after restart. Check backup and offline-agent needs first.
+
+Message inspection polls every two seconds when Live is enabled and displays
+at most 50 records at a time. The health view reports service counters and
+can sample ACK throughput and mean publish latency between refreshes.
