@@ -3,6 +3,12 @@ const login = document.querySelector("#login");
 const settings = document.querySelector("#settings");
 const change = document.querySelector("#change");
 const status = document.querySelector("#status");
+const lanHttp = !["127.0.0.1", "[::1]", "localhost"].includes(location.hostname);
+if (lanHttp) {
+  document.querySelector("#proof-field").hidden = true;
+  document.querySelector("#proof-help").textContent = "For first use, paste your one-time setup code in Password.";
+  document.querySelector("#agent-origin").value = location.origin;
+}
 let csrf;
 
 async function post(action, body) {
@@ -193,7 +199,7 @@ function makeConfig() {
   try {
     const origin = new URL(byId("agent-origin").value);
     const loopback = ["127.0.0.1", "[::1]", "localhost"].includes(origin.hostname);
-    if (!(origin.protocol === "https:" || origin.protocol === "http:" && loopback)
+    if (!(origin.protocol === "https:" || origin.protocol === "http:" && (loopback || lanHttp && origin.origin === location.origin))
         || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) {
       throw new Error("Use a trusted HTTPS origin or loopback HTTP.");
     }
@@ -207,7 +213,16 @@ function makeConfig() {
 byId("agent-origin").addEventListener("input", makeConfig);
 byId("copy").onclick = run(async () => {
   if (!byId("config").value) return;
-  await navigator.clipboard.writeText(byId("config").value);
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(byId("config").value);
+  } else {
+    byId("config").focus();
+    byId("config").select();
+    if (!document.execCommand("copy")) {
+      status.textContent = "Configuration selected. Use your browser’s copy command.";
+      return;
+    }
+  }
   status.textContent = "Configuration copied.";
 });
 byId("dismiss").onclick = clearCredentials;

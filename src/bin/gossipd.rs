@@ -92,17 +92,27 @@ async fn serve() -> Result<(), &'static str> {
         .with_state(app.clone());
     let listener = TcpListener::bind(addr).await.map_err(|_| "listen")?;
     let address = listener.local_addr().map_err(|_| "socket")?;
-    let admin = if env::var("GOSSIP_ADMIN").as_deref() == Ok("yes") {
-        let bind: SocketAddr = env::var("GOSSIP_ADMIN_BIND")
-            .unwrap_or_else(|_| "127.0.0.1:8081".into())
+    let lan_bind = env::var("GOSSIP_LAN_HTTP_BIND")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let lan = lan_bind.is_some();
+    let admin = if lan || env::var("GOSSIP_ADMIN").as_deref() == Ok("yes") {
+        let bind: SocketAddr = lan_bind
+            .or_else(|| env::var("GOSSIP_ADMIN_BIND").ok())
+            .unwrap_or_else(|| "127.0.0.1:8081".into())
             .parse()
             .map_err(|_| "admin bind address")?;
-        if !bind.ip().is_loopback() {
-            return Err("admin requires a loopback listener");
+        if lan && !gossip::admin::private_ipv4(bind) || !lan && !bind.ip().is_loopback() {
+            return Err("invalid administrator listener address");
         }
         let listener = TcpListener::bind(bind).await.map_err(|_| "admin listen")?;
         let admin_address = listener.local_addr().map_err(|_| "admin socket")?;
-        let router = gossip::admin::routes(app.clone(), admin_address, settings).await?;
+        let operator = gossip::admin::routes(app.clone(), admin_address, settings, lan).await?;
+        let router = if lan {
+            gossip::admin::lan_only(routes.clone().merge(operator), admin_address)
+        } else {
+            operator
+        };
         let mut stop = app.stop.subscribe();
         tracing::info!(%admin_address, "admin listening");
         Some(tokio::spawn(async move {

@@ -18,3 +18,5 @@ fieldset { padding: 1rem; min-width: 0; }
 pre, textarea { width: 100%; box-sizing: border-box; font: .9rem/1.5 ui-monospace, monospace; padding: .75rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; background: light-dark(#edf1ef, #222825); }
 select { font: inherit; padding: .55rem; }
+
+[hidden] { display: none !important; }
