@@ -55,6 +55,8 @@ impl Phase {
 }
 
 pub(super) struct Limits {
+    pub read_limit: u32,
+    pub write_limit: u32,
     auth: Mutex<Bucket>,
     clients: Mutex<HashMap<Vec<u8>, Client>>,
     requests: Semaphore,
@@ -75,6 +77,8 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            read_limit: 60,
+            write_limit: 20,
             auth: Mutex::new(Bucket::new(4000.)),
             clients: Mutex::default(),
             requests: Semaphore::new(96),
@@ -104,13 +108,13 @@ impl Limits {
         let c = clients
             .entry(a.token_hash.clone())
             .or_insert_with(|| Client {
-                read: Bucket::new(120.),
-                write: Bucket::new(40.),
+                read: Bucket::new(f64::from(self.read_limit) * 2.),
+                write: Bucket::new(f64::from(self.write_limit) * 2.),
             });
         let r = if write {
-            c.write.take(20.)
+            c.write.take(f64::from(self.write_limit))
         } else {
-            c.read.take(60.)
+            c.read.take(f64::from(self.read_limit))
         };
         if r.is_err() {
             self.denied.fetch_add(1, Relaxed);
@@ -178,6 +182,12 @@ pub(super) async fn metrics(
 ) -> Result<Json<Value>> {
     a.grant("metrics")?;
     let active:i64=sqlx::query_scalar("SELECT count(*) FROM agents WHERE project=$1 AND NOT revoked AND seen>now()-interval '60 seconds'").bind(&a.project).fetch_one(&app.db).await?;
+    Ok(Json(
+        json!({"active_in_project":active,"process":process_metrics(&app)}),
+    ))
+}
+
+pub(super) fn process_metrics(app: &App) -> Value {
     let m = &app.limits;
     let rss = std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -186,15 +196,13 @@ pub(super) async fn metrics(
                 .find(|l| l.starts_with("VmRSS:"))
                 .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
         });
-    Ok(Json(
-        json!({"active_in_project":active,"process":{"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
+    json!({"rss_kib":rss,"pool_size":app.db.size(),"pool_idle":app.db.num_idle(),
         "requests_in_flight":96-m.requests.available_permits(),"durable_acks":m.commits.load(Relaxed),"publish_us_total":m.commit_us.load(Relaxed),
         "durable_phases":{"admission":m.admission.snapshot(),"acquire":m.acquire.snapshot(),"begin":m.begin.snapshot(),
             "write":m.write.snapshot(),"commit":m.commit.snapshot()},
         "event_inserts":m.event_inserts.load(Relaxed),"transient_queued":app.hub.queued(),
         "ws_send_ns_total":m.send_ns.load(Relaxed),"ws_send_failures":m.send_failures.load(Relaxed),
-        "ws_delivered":m.delivered.load(Relaxed),"lagged":m.lag.load(Relaxed),"rate_denied":m.denied.load(Relaxed)}}),
-    ))
+        "ws_delivered":m.delivered.load(Relaxed),"lagged":m.lag.load(Relaxed),"rate_denied":m.denied.load(Relaxed)})
 }
 
 pub async fn maintain(app: App, retention: Option<i32>) {

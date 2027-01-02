@@ -10,3 +10,11 @@ input, button { font: inherit; padding: .65rem; border: 1px solid GrayText; bord
 button { justify-self: start; cursor: pointer; }
 button:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
 #status { min-height: 1.5em; }
+main { max-width: 58rem; }
+#operator[hidden] { display: none; }
+#operator h2 { margin-top: 2rem; }
+.actions, #projects, #agents { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+fieldset { padding: 1rem; min-width: 0; }
+pre, textarea { width: 100%; box-sizing: border-box; font: .9rem/1.5 ui-monospace, monospace; padding: .75rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; background: light-dark(#edf1ef, #222825); }
+select { font: inherit; padding: .55rem; }
