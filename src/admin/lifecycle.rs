@@ -39,7 +39,7 @@ pub(super) async fn operator(
     let must_change: bool = sqlx::query_scalar("SELECT must_change FROM admin_account FOR SHARE")
         .fetch_one(&mut *tx)
         .await?;
-    authorize(&mut *tx, headers).await?;
+    authorize(&mut *tx, headers, portal.lan).await?;
     if must_change {
         return Err(forbidden());
     }

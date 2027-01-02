@@ -184,3 +184,26 @@ Retain both the deployed release revision and the TLS CA data. Stop only
 the named Gossip Compose project to roll back a fresh installation, keeping
 its data and certificate directories intact. Verify the preexisting service
 health before and after deployment.
+
+### Explicit private LAN HTTP mode
+
+Set `GOSSIP_LAN_HTTP_BIND` to a specific RFC 1918 IPv4 address and port on
+a trusted /24. For example, `192.168.1.62:8080` serves both the portal at
+`/admin` and the authenticated agent API. The process checks the actual
+peer subnet, exact Host and absence of forwarding headers. Admin form
+submissions also require the same Origin. With this mode enabled the
+admin listener uses a host-only, HttpOnly, SameSite=Strict cookie scoped
+to /admin. The loopback-only mode retains its separate Secure cookie.
+
+On a fresh database, supply a mode-0600
+`GOSSIP_ADMIN_BOOTSTRAP_PROOF_FILE` with 32 random bytes encoded as 64 hex
+characters. Enter the proof in the Password field for user `admin`. The
+portal requires a new password before it permits administration. Convey
+the proof to the owner through a trusted local or encrypted channel.
+Complete any pending default-password loopback setup before switching an
+existing account to this mode. An already initialized account can keep
+its password. Remove the original proof file after initialization.
+
+HTTP sends authentication and data without encryption. Use this mode only
+on the approved private subnet and keep it out of port forwards and public
+proxies. The HTTPS agent listener can continue serving clients unchanged.

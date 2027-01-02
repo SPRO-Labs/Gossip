@@ -1,4 +1,4 @@
-# Linux host networking keeps both Gossip listeners on the CT loopback.
+# Listeners use loopback except for explicitly enabled private LAN HTTP.
 # The database shares a Unix socket with Gossip and has no network interface.
 services:
   db:
@@ -34,6 +34,7 @@ services:
       GOSSIP_BIND: 127.0.0.1:8187
       GOSSIP_ADMIN_BIND: 127.0.0.1:8188
       GOSSIP_ADMIN: ${GOSSIP_ADMIN:-no}
+      GOSSIP_LAN_HTTP_BIND: ${GOSSIP_LAN_HTTP_BIND:-}
       DATABASE_URL: postgres://gossip:${GOSSIP_DB_PASSWORD:?required}@localhost/gossip?host=%2Fvar%2Frun%2Fpostgresql
     env_file:
       - path: ./admin.env
