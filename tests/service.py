@@ -57,6 +57,8 @@ class Service(unittest.TestCase):
                             env=env, stdout=sp.PIPE, text=True)
         for line in cls.proc.stdout:
             fields = json.loads(line)["fields"]
+            if "admin_address" in fields:
+                cls.admin_url = "http://" + fields["admin_address"]
             if "address" in fields:
                 cls.url = "http://" + fields["address"]
                 return

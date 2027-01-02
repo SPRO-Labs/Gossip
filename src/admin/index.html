@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gossip administration</title>
+<link rel="stylesheet" href="/admin/style.css">
+<script src="/admin/app.js" defer></script>
+<main>
+  <header><span>Gossip</span><h1>Administration</h1></header>
+  <p id="status" role="status" aria-live="polite"></p>
+  <form id="login">
+    <h2>Sign in</h2>
+    <label>Username <input name="username" value="admin" autocomplete="username" required></label>
+    <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+    <label>Bootstrap proof <input type="password" name="proof" autocomplete="off" maxlength="256" aria-describedby="proof-help"></label>
+    <small id="proof-help">Required when signing in with the temporary default password.</small>
+    <button>Sign in</button>
+  </form>
+  <section id="settings" hidden>
+    <h2>Settings</h2>
+    <form id="change">
+      <h3>Change password</h3>
+      <label>New password <input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+      <button>Save password</button>
+    </form>
+    <button id="logout" type="button">Sign out</button>
+  </section>
+</main>
+</html>
