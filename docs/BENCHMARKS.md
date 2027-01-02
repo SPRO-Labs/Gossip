@@ -579,3 +579,19 @@ worker and can reflect slow requests as well as client scheduling.
 Project admission also frequently exceeded the budget. These observations
 cannot isolate a single cause. Storage was Docker-managed and the network
 was loopback. Sustained SSD and LAN acceptance remain open.
+
+### Administrator listener disabled, 2027-01-01
+
+Compared service `1267385` with `1a023e4` in two serial synthetic
+loopback runs with the admin listener disabled. Each fresh PostgreSQL
+fixture used 100 agents, 1,000 original 1 KiB writes scheduled at 250/s
+and the existing `--durable-only --profile` mode. All 2,000 receipts
+matched ordered replay after forced restart.
+
+| Build | ACKs/s | Scheduled p50 / p95 / p99 ms | Over 25 ms | Replay ms |
+| --- | ---: | --- | ---: | ---: |
+| Main | 250.0 | 4.147 / 6.981 / 23.119 | 6 | 82.185 |
+| Admin foundation | 250.1 | 4.139 / 6.370 / 12.481 | 5 | 80.458 |
+
+These short runs exercise the agent path with the portal off. Measuring
+contention during concurrent administrator activity remains part of #44.

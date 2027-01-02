@@ -1,3 +1,4 @@
+pub mod admin;
 mod coord;
 mod events;
 mod mcp;

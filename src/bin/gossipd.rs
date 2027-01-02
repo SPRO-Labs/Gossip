@@ -26,6 +26,11 @@ async fn main() {
 }
 
 async fn serve() -> Result<(), &'static str> {
+    let recover = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [command] if command == "admin-recover" => true,
+        _ => return Err("unknown command"),
+    };
     let addr: SocketAddr = env::var("GOSSIP_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()
@@ -51,6 +56,9 @@ async fn serve() -> Result<(), &'static str> {
     .run(&db)
     .await
     .map_err(|_| "migration")?;
+    if recover {
+        return gossip::admin::recover(&db).await;
+    }
     let mut app = App::new(db.clone());
     app.vector = gossip::vector::Connector::config()?.map(std::sync::Arc::new);
     let worker = app.vector.clone().map(|worker| {
@@ -78,6 +86,32 @@ async fn serve() -> Result<(), &'static str> {
         .with_state(app.clone());
     let listener = TcpListener::bind(addr).await.map_err(|_| "listen")?;
     let address = listener.local_addr().map_err(|_| "socket")?;
+    let admin = if env::var("GOSSIP_ADMIN").as_deref() == Ok("yes") {
+        let bind: SocketAddr = env::var("GOSSIP_ADMIN_BIND")
+            .unwrap_or_else(|_| "127.0.0.1:8081".into())
+            .parse()
+            .map_err(|_| "admin bind address")?;
+        if !bind.ip().is_loopback() {
+            return Err("admin requires a loopback listener");
+        }
+        let listener = TcpListener::bind(bind).await.map_err(|_| "admin listen")?;
+        let admin_address = listener.local_addr().map_err(|_| "admin socket")?;
+        let router = gossip::admin::routes(db.clone(), admin_address).await?;
+        let mut stop = app.stop.subscribe();
+        tracing::info!(%admin_address, "admin listening");
+        Some(tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            })
+            .await
+        }))
+    } else {
+        None
+    };
     tracing::info!(%address,"listening");
     let mut term =
         signal::unix::signal(signal::unix::SignalKind::terminate()).map_err(|_| "signal")?;
@@ -88,6 +122,12 @@ async fn serve() -> Result<(), &'static str> {
         })
         .await
         .map_err(|_| "http")?;
+    if let Some(admin) = admin {
+        admin
+            .await
+            .map_err(|_| "admin task")?
+            .map_err(|_| "admin http")?;
+    }
     if let Some(worker) = worker {
         worker.await.map_err(|_| "embedding worker")?;
     }

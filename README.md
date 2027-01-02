@@ -27,7 +27,7 @@ Rust (Tokio + Axum WebSockets), PostgreSQL with PostgreSQL full-text search (GIN
 ## Non-goals
 - GitHub synchronization, GitHub App, repository mirroring or an alternative issue tracker.
 - AI-generated decisions as truth, background LLM/embedding inference in request paths.
-- Distributed consensus, multi-region clusters, UI dashboards or third-party broker dependencies for v1.
+- Distributed consensus, multi-region clusters or third-party broker dependencies for v1.
 - Unverified claims of latency or throughput.
 
 ## Project conventions
@@ -79,3 +79,31 @@ for load, replay, outage, and slow-reader scenarios.
 Use the [Python, TypeScript and Rust SDKs](sdk/README.md) for scoped native
 HTTP calls and live subscriptions. Run `scripts/test-sdks` for the three-agent
 demo. It requires the normal test prerequisites plus Node.js 22+ and npm.
+
+
+## Local administrator setup
+
+Set `GOSSIP_ADMIN=yes` to start a separate admin listener on loopback.
+It defaults to `127.0.0.1:8081`. Override it with `GOSSIP_ADMIN_BIND` to
+choose an available loopback address and port. The agent listener has no
+admin routes.
+On a fresh database, supply one owner-only file (mode 0600) containing
+either a strong initial password via `GOSSIP_ADMIN_INITIAL_PASSWORD_FILE`
+or a random bootstrap proof via `GOSSIP_ADMIN_BOOTSTRAP_PROOF_FILE`. Use a
+32-byte proof generated locally and encoded as 64 hexadecimal characters. Enter the exact
+listener address in the browser, for example `http://127.0.0.1:8081/admin`.
+The username is `admin`. With a proof file, use the temporary password
+`admin` and enter the proof in its separate field.
+
+Change the password in Settings and sign in again. PostgreSQL keeps the
+salted Argon2id hash. Remove the initial file configuration once initialized.
+Keep `/admin` and all its subpaths outside the forwarding configuration.
+The portal checks the direct peer, exact Host and Origin, and rejects proxy
+headers. The setup proof protects the temporary password even if a proxy
+forwards requests with rewritten headers.
+
+To recover, stop Gossip and run `gossipd admin-recover` with the existing
+`DATABASE_URL` and `GOSSIP_ADMIN_RECOVERY_PASSWORD_FILE` pointing at a new
+operator-owned 0600 password file. The command updates the administrator
+hash, invalidates all sessions, records recovery and exits. Restart Gossip
+normally. Sign in with the recovery password and change it in Settings.

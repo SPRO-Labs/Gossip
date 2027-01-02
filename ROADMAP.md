@@ -19,6 +19,10 @@
 **Exit:** testable end-to-end network with persistence and project isolation.
 
 ## P1 — reliable deployment
+
+- Embedded loopback administrator portal ([#44](https://github.com/SPRO-Labs/Gossip/issues/44)).
+  Verify setup and recovery, agent and project lifecycle, persistent settings
+  and scoped inspection before closing the issue.
 7. Atomic task leases/renewal/fencing.
 8. Presence, heartbeat TTL and compact context handoffs.
 9. MCP Streamable HTTP adapter mapping to same core permissions.

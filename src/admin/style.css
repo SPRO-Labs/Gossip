@@ -1,0 +1,12 @@
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+main { max-width: 34rem; margin: 4rem auto; padding: 0 1.25rem; }
+header span { font-weight: 700; color: light-dark(#185a42, #8ce7bf); }
+h1 { margin: .25rem 0 1.5rem; }
+form, section { display: grid; gap: .9rem; }
+section[hidden], form[hidden] { display: none; }
+label { display: grid; gap: .25rem; font-weight: 600; }
+input, button { font: inherit; padding: .65rem; border: 1px solid GrayText; border-radius: .35rem; }
+button { justify-self: start; cursor: pointer; }
+button:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+#status { min-height: 1.5em; }
